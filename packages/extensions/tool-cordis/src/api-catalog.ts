@@ -800,9 +800,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'rejection status, or undefined when the route may accept the request.',
       },
       {
-        signature: 'admit(request: ConnectionTrustRequest): PeerAdmission',
-        description: 'Apply Host/Origin checks and admit the first live Peer returned by a registered credential verifier.',
-        parameters: [{ name: 'request', description: 'request headers from the HTTP or upgrade request.' }],
+        signature: 'admit( request: ConnectionTrustRequest, appendHeader?: (name: \'set-cookie\', value: string) => void, ): PeerAdmission',
+        description: 'Admit an HTTP request against its registered credential verifiers and live Peer.',
+        parameters: [{ name: 'request', description: 'request headers from the HTTP or upgrade request.' }, { name: 'appendHeader', description: 'accepted for interface compatibility; credential verifiers own their credentials and cannot attach response headers, so no cookie refresh rides this path (the index exchange still refreshes).' }],
         returns: 'the credential\'s Peer, or the rejection status.',
       },
       {
@@ -6628,6 +6628,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ConnectionRequestBodyMode',
     declaration: 'export type ConnectionRequestBodyMode = \'buffered\' | \'streaming\';',
+  },
+  {
+    name: 'ConnectionRequestRejection',
+    declaration: 'export type ConnectionRequestRejection = 401 | 403 | 503 | undefined;',
   },
   {
     name: 'ConnectionRpcAttachment',

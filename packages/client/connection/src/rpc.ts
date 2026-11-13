@@ -254,9 +254,9 @@ export interface HostConnectionHandle {
    * Apply Connection's Host/Origin checks and credential verification to
    * another Web route.
    * @param request - request headers from the HTTP or upgrade request.
-   * @param appendHeader - when supplied and the request crossed a UTC day since
-   *   its cookie was issued, receives a fresh full-lifetime Set-Cookie value to
-   *   attach to the response; upgrades have no response headers and drop it.
+   * @param appendHeader - accepted for interface compatibility; credential
+   *   verifiers own their credentials and cannot attach response headers, so
+   *   no cookie refresh rides this path (the index exchange still refreshes).
    * @returns rejection status, or undefined when the route may accept the request.
    */
   requestRejection(
@@ -267,9 +267,9 @@ export interface HostConnectionHandle {
   /**
    * Admit an HTTP request against its registered credential verifiers and live Peer.
    * @param request - request headers from the HTTP or upgrade request.
-   * @param appendHeader - when supplied and the request crossed a UTC day since
-   *   its cookie was issued, receives a fresh full-lifetime Set-Cookie value to
-   *   attach to the response; upgrades have no response headers and drop it.
+   * @param appendHeader - accepted for interface compatibility; credential
+   *   verifiers own their credentials and cannot attach response headers, so
+   *   no cookie refresh rides this path (the index exchange still refreshes).
    * @returns the credential's Peer, or the rejection status.
    */
   admit(
