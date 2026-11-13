@@ -601,17 +601,17 @@ describe('connection node half', () => {
     expect(routes).toHaveLength(0)
   })
 
-  it('attaches the daily cookie refresh to a dedicated RPC channel response', async () => {
+  it('serves a dedicated RPC channel response without a refresh header', async () => {
     vi.useFakeTimers()
     // Issue the browser cookie on an earlier UTC day so the request that opens
-    // the dedicated channel is due a refresh; the route owns the response, so
-    // the refresh must land on it as a Set-Cookie header.
+    // the dedicated channel crosses a refresh boundary; the route owns the
+    // response, and credential verifiers cannot attach headers, so none lands.
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'))
     const ctx = new Context()
     const routes: WebRoute[] = []
     provideBrowserCredentials(ctx)
     ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
-    const fiber = ctx.plugin({ inject: [...inject], apply })
+    const fiber = await mountConnection(ctx)
     try {
       await fiber.await()
       const connection = ctx.get('connection') as HostConnectionHandle
@@ -630,8 +630,6 @@ describe('connection node half', () => {
         payload: { args: {} },
       } satisfies ClientRequest), result.response)
       expect(result.state.status).toBe(200)
-      // Credential verifiers cannot attach response headers, so a due refresh
-      // no longer lands on the channel response (see requestRejection above).
       expect(result.response.getHeader('set-cookie')).toBeUndefined()
       await remove()
     } finally {

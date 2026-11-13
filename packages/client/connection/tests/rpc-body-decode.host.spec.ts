@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest'
 import type { ClientRequest } from '../src/rpc.ts'
 import { RpcId } from '../src/rpc.ts'
 import { HostConnectionService } from '../src/rpc-host.ts'
+import { ConnectionAuthentication } from '../src/authentication.ts'
 import type { AuthenticationProvider } from '../src/rpc.ts'
 import { Context } from '@deepseek-ai/cordis'
 
@@ -38,7 +39,9 @@ async function mounted(): Promise<{
     export: (message) => { messages.push(String(message.args[0])) },
   })
   const fiber = ctx.plugin((pluginCtx) => {
-    pluginCtx.connection.authentication.register(authStub())
+    // The registry is mounted by the service's own apply path; register before
+    // the service reads it so the stub provider wins the lookup order.
+    new ConnectionAuthentication(pluginCtx).register(authStub())
     new HostConnectionService(pluginCtx, [])
   })
   await fiber.await()

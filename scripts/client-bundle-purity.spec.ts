@@ -17,7 +17,7 @@ type ResolveId = (source: string) => null | { id: string; external: boolean }
 
 interface CssModulePlugin {
   name: string
-  resolveId?: { order: 'pre'; handler: (source: string, importer: string | undefined) => Promise<null | string> | null | string }
+  resolveId?: (source: string, importer: string | undefined) => Promise<null | string> | null | string
   load?: (this: { addWatchFile: (id: string) => void }, id: string) => Promise<unknown>
 }
 
@@ -839,7 +839,7 @@ describe('client bundle CSS Modules watch graph', () => {
       '../packages/client/ui-conversation/src/client/queue/QueueDock.module.css',
       import.meta.url,
     ))
-    const virtualId = await plugin.resolveId?.handler?.('./QueueDock.module.css', importer)
+    const virtualId = await plugin.resolveId?.('./QueueDock.module.css', importer)
     if (virtualId === null || virtualId === undefined) throw new Error('CSS Modules import was not resolved')
     const addWatchFile = vi.fn()
 

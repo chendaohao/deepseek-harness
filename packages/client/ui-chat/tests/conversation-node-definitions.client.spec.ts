@@ -2897,6 +2897,8 @@ describe('built-in conversation node Definitions', () => {
     const retry = node(snapshot(value), 'model-retry')
     expect(retry?.visibility).toBe('visible')
     expect(snapshot(value).order).toContain(retry?.key)
+  })
+
   it.each(['replace', 'append', 'prepend'] as const)('places one divider at the latest inherited history marker via %s', (mode) => {
     const entries = [
       at(0, 'session/end-seed', { inherited: true }),
@@ -3244,8 +3246,6 @@ describe('built-in conversation node Definitions', () => {
   })
 })
 
-
-})
 it('retains a sign-out cancellation notice when reopening a partial turn', () => {
   const value = assembler([
     at(7, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'deepseek-account/signed-out' } } }),

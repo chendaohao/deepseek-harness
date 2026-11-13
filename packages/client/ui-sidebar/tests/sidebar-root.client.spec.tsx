@@ -335,8 +335,8 @@ describe('SidebarRoot shell', () => {
       {...allowAllAccess}
       startSession={startSession} toggleSidebar={vi.fn()} trackEntryClick={trackEntryClick} t={t}
       renderFactorySlot={() => null}
-      renderSlot={((_key: string, _owner: unknown, options?: { fallback?: ReactNode }) =>
-        options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
+      renderSlot={((_key: string, _owner: unknown, options?: { fallback?: ReactNode; children?: ReactNode }) =>
+        options?.children ?? options?.fallback ?? null) as SidebarRootComponentProps['renderSlot']}
     />)
     vi.useFakeTimers()
 

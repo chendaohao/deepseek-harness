@@ -48,6 +48,14 @@ async function loadComposition(compression: string): Promise<Context> {
   ].join('\n'))
   context = new Context()
   context.baseUrl = pathToFileURL(root).href + '/'
+  // Admission runs through the webserver/authorize bail event; the compression
+  // suite exercises transport behavior only, so one allow answer keeps every
+  // registered route answerable without a credential stack.
+  const owner = {
+    id: 'compress-owner', principal: { kind: 'owner' }, interactions: 'answer',
+    signal: new AbortController().signal, dispose: async () => {},
+  } as never
+  context.on('webserver/authorize', () => ({ kind: 'allow' as const, peer: owner }))
   await context.plugin(Loader)
   context.loader.builtins.include = Include
   const modules = new Map<string, unknown>([
