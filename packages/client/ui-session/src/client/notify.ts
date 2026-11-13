@@ -9,7 +9,7 @@
  */
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionStatusSnapshot } from './index.ts'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 
 /** Document visibility and notification permission, browser-shaped for tests. */
 export interface NotifyEnvironment {

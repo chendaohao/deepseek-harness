@@ -286,7 +286,7 @@ export class SettingsForms extends Service {
     ctx.on('app-boot/config-reload', () => { this.invalidate() })
     // `update` writes through `configEditor`, so the import must not start before the Loader has settled that
     // service; waiting only on the Loader leaves the first writes racing an inactive context.
-    void ctx.root.loader.await()
+    void ctx[Context.root].loader.await()
       .then(() => ctx.inject(['configEditor'], () => this.importLegacyDocument()))
       .catch((error: unknown) => { ctx.logger.error(error) })
   }
