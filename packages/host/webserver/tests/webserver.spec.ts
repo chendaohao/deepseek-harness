@@ -87,6 +87,9 @@ async function tlsFixture(): Promise<TlsFixture> {
  * for an explicit empty `tls:` (what a user's `tls:` with no value parses to),
  * or undefined to omit the field entirely.
  */
+/** The owner Peer each composition's authorize bail admits, keyed by its context. */
+const admittedPeers = new WeakMap<Context, PeerScope>()
+
 async function loadComposition(
   port = 0,
   host = '127.0.0.1',
@@ -115,6 +118,15 @@ async function loadComposition(
   const context = new Context()
   compositions.push({ context, root })
   context.baseUrl = pathToFileURL(root).href + '/'
+  // Admission runs through the webserver/authorize bail event; this suite
+  // exercises transport semantics only, so one always-allow answer with an
+  // owner Peer keeps registered routes answerable without a credential stack.
+  const owner = {
+    id: 'webserver-spec-owner', principal: { kind: 'owner' }, interactions: 'answer',
+    signal: new AbortController().signal, dispose: async () => {},
+  } as never
+  admittedPeers.set(context, owner as PeerScope)
+  context.on('webserver/authorize', () => ({ kind: 'allow' as const, peer: owner }))
   await context.plugin(Loader)
   context.loader.builtins.include = Include
   const modules = new Map<string, unknown>([
@@ -547,13 +559,14 @@ describe('real Loader composition', () => {
     expect(created.headers.getSetCookie()).toEqual(['a=1; Path=/', 'b=2; Path=/'])
     expect(await created.text()).toBe('RESOURCE')
     // Host and Cookie reach the resource: browser authentication reads them.
+    // Admission answers the owner Peer for HTTP dispatch in this composition.
     expect(seen).toEqual({
       url: 'http://x/resource?q=1',
       method: 'GET',
       probe: 'probe',
       host: `127.0.0.1:${String(port)}`,
       cookie: 'a=b',
-      peer: undefined,
+      peer: admittedPeers.get(loaded)!,
     })
 
     // The status and headers arrive before the first body chunk exists.
@@ -718,7 +731,10 @@ describe('real Loader composition', () => {
       expect(response.status).toBe(200)
       expect(await response.text()).toBe((await request(port, path)).body)
     }
-    expect(readersOf).toEqual([peer, undefined, peer, undefined, peer, undefined])
+    // In-process reads pass the given Peer; HTTP dispatch passes the admitted
+    // owner Peer the authorize bail answers with (no credential stack here).
+    const ownerPeer = admittedPeers.get(loaded)!
+    expect(readersOf).toEqual([peer, ownerPeer, peer, ownerPeer, peer, ownerPeer])
     // A HEAD read keeps the status and headers and drops the body, as HTTP does.
     const headRead = await read('/assets/deep/leaf', { method: 'HEAD' })
     expect(headRead.status).toBe(200)
