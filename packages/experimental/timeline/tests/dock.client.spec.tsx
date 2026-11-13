@@ -100,7 +100,7 @@ describe('the composer task strip', () => {
   it('uses the default progress display for a new plan while settings load', () => {
     const loading = props({ ...view, trees: [{ ...tree, tasks: [] }] })
     render(<TaskDock {...loading} useSettings={select => select({
-      status: 'loading', value: undefined, writable: false, revision: undefined, base: {}, user: {},
+      status: 'loading', value: undefined, writable: false, revision: undefined, base: {}, user: {}, writeRefusal: undefined, writeFailure: undefined, mode: 'host',
     })} />)
     expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('0')
     expect(screen.getByText('0.00%')).toBeTruthy()

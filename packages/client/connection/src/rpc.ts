@@ -108,7 +108,7 @@ export interface ConnectionTrustRequest {
 }
 
 /** HTTP status returned before dispatch, or undefined when the request may proceed. */
-export type ConnectionRequestRejection = 401 | 403 | undefined
+export type ConnectionRequestRejection = 401 | 403 | 503 | undefined
 
 /** Outcome of one authenticated request, with the cookie refresh when due. */
 export interface ConnectionAuthenticationVerdict {
@@ -130,6 +130,15 @@ export interface ConnectionAuthenticationVerdict {
 
 /** Root/index request facts used by the browser-token exchange. */
 export interface ConnectionIndexRequest extends ConnectionTrustRequest {
+  readonly method?: string | undefined
+  readonly url?: string | undefined
+}
+
+/** Root/index response operations owned by the browser-token exchange. */
+export interface ConnectionIndexResponse {
+  writeHead(status: number, headers?: Readonly<Record<string, string>>): unknown
+  end(body?: string): unknown
+}
 
 /** A credential verifier returning the existing Peer this request may represent. */
 export interface AuthenticationProvider {

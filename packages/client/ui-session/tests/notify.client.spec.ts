@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionStatusSnapshot } from '../src/client/index.ts'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
   browserNotifyEnvironment, installCompletionNotifier, type NotifyEnvironment,
 } from '../src/client/notify.ts'
@@ -65,7 +65,7 @@ function harness(overrides?: Partial<NotifyEnvironment>): Harness {
 }
 
 const status = (id: SessionId, running: boolean | undefined): SessionStatusSnapshot =>
-  new Map([[id, { running, pendingInteraction: undefined, completionUnread: false }]])
+  new Map([[id, { running, pendingInteraction: undefined, completionUnread: false, completionFailed: false }]])
 
 describe('completion notifier', () => {
   it('notifies once for a running-to-stopped edge in a hidden document', () => {

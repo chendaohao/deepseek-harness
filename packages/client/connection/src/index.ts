@@ -16,6 +16,8 @@ import { ConnectionRecoveryConfigSchema, resolveConnectionConfig, type Connectio
 export type {
   AuthenticationProvider,
   PeerAdmission,
+  ConnectionAuthenticationVerdict,
+  ConnectionRequestRejection,
   ConnectionFetchMethod,
   ConnectionFetchHandler,
   ConnectionFetchRoute,
@@ -142,24 +144,13 @@ export function apply(ctx: Context, config?: ConnectionConfig): void {
         auth: 'required',
         handler: async (req, res, peer) => {
           if (peer === undefined || res.destroyed) return
-          await webCtx.waterfall('connection/request', req, res, () => bridge(req, res, fetchHandler, peer, maxRequestBodyBytes))
+          // Request facts ride AsyncLocalStorage so a deep Remote owner (e.g. the
+          // settings write fence) can observe them without a threaded parameter.
+          await runWithRequestFacts(factsFrom(req), () => webCtx.waterfall('connection/request', req, res, () => bridge(req, res, fetchHandler, peer, maxRequestBodyBytes)))
         },
       }
       webCtx.effect(() => webCtx.webServer.register(route), 'client-connection: /api route')
     })
-    const fetchHandler = connection.createSharedFetchHandler(API_PATH)
-    const route: WebRoute = {
-      kind: 'prefix',
-      path: API_PATH,
-      auth: 'required',
-      handler: async (req, res, peer) => {
-        if (peer === undefined || res.destroyed) return
-        // Request facts ride AsyncLocalStorage so a deep Remote owner (e.g. the
-        // settings write fence) can observe them without a threaded parameter.
-        await runWithRequestFacts(factsFrom(req), () => webCtx.waterfall('connection/request', req, res, () => bridge(req, res, fetchHandler, peer, maxRequestBodyBytes)))
-      },
-    }
-    webCtx.effect(() => webCtx.webServer.register(route), 'client-connection: /api route')
   })
   ctx.inject(['attachments'], (attachmentCtx) => {
     assertImageBodyCapacity(attachmentCtx, maxRequestBodyBytes)

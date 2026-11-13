@@ -67,6 +67,8 @@ export type SubagentErrorCode =
   | 'CONTINUATION_UNAVAILABLE'
   /** Continuation needs Session persistence that is absent or failed. */
   | 'PERSISTENCE_UNAVAILABLE'
+  /** The direct parent of the targeted agent is not live, so it cannot relay the message. */
+  | 'PARENT_UNAVAILABLE'
   /** A requested agent name does not satisfy the naming rule. */
   | 'INVALID_AGENT_NAME'
   /** A requested agent name is already used by a sibling. */

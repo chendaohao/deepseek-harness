@@ -1139,7 +1139,7 @@ describe('Typert Remote streams', () => {
   it('propagates the upgrade request facts into every mux stream open', async () => {
     const { ctx } = await setup(true)
     const socket = new WebSocket(`ws://127.0.0.1:${String(ctx.webServer.port)}/api/remote.mux`, {
-      headers: { cookie: browserCookie(ctx) },
+      headers: { cookie: await browserCookie(ctx) },
     })
     await once(socket, 'open')
     const frames: Record<string, unknown>[] = []
@@ -1159,7 +1159,7 @@ describe('Typert Remote streams', () => {
     const origin = `ws://127.0.0.1:${String(ctx.webServer.port)}/api/remote.mux`
     const connectMux = async (proxied: boolean): Promise<{ socket: WebSocket; frames: Record<string, unknown>[] }> => {
       const socket = new WebSocket(origin, {
-        headers: { cookie: browserCookie(ctx), ...proxied ? { 'x-dsh-proxied': '1' } : {} },
+        headers: { cookie: await browserCookie(ctx), ...proxied ? { 'x-dsh-proxied': '1' } : {} },
       })
       const frames: Record<string, unknown>[] = []
       socket.on('message', (data) => { frames.push(JSON.parse(rawText(data)) as Record<string, unknown>) })

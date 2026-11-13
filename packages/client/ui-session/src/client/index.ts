@@ -643,7 +643,7 @@ export function apply(ctx: Context): void {
     child.effect(() => child.locale.register(NS, {
       zh, en, ja, es, fr, de, ru, pt,
     }), 'ui-session: dictionaries')
-    installNotifier(child, service)
+    installNotifier(child)
   })
   ctx.slots.provideRoot({
     hooks: {
@@ -671,7 +671,7 @@ export function apply(ctx: Context): void {
  * @param ctx - Client Cordis context.
  * @param service - the Session UI status service the notifier observes.
  */
-function installNotifier(ctx: Context, service: UiSessionService): void {
+function installNotifier(ctx: Context): void {
   const t = ctx.locale.bind(NS)
   const settings = ctx.configForms.get<NotifySettings>(NOTIFY_SETTINGS_NAMESPACE)
   const enabled = (): boolean => settings.getSnapshot().value?.completionNotifications === true
@@ -697,8 +697,11 @@ function installNotifier(ctx: Context, service: UiSessionService): void {
   }, NotifyRow))
   // `uiSession.sessionStatus` comes from the ui-session-status plugin; without
   // it there is no status table to observe, so the notifier stays off rather
-  // than failing the read.
-  const status = ctx.has('uiSession.sessionStatus') ? ctx.uiSession.sessionStatus : undefined
+  // than failing the read. The merge that types the member ships with that
+  // plugin, so the read goes through the service name and a structural cast.
+  const status = ctx.get('uiSession.sessionStatus', false) as
+    | Parameters<typeof installCompletionNotifier>[0]['status']
+    | undefined
   if (status === undefined) return
   ctx.effect(() => installCompletionNotifier({
     status,

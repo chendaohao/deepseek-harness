@@ -109,7 +109,7 @@ describe('conversation task cards', () => {
       tasks: receipt.tasks.map(task => ({ ...task, status: 'active', note: '' })) }
     const base = props({ timeline: updated })
     const loading: typeof base.useSettings = selector => selector({
-      status: 'loading', value: undefined, writable: false, revision: undefined, base: {}, user: {},
+      status: 'loading', value: undefined, writable: false, revision: undefined, base: {}, user: {}, writeRefusal: undefined, writeFailure: undefined, mode: 'host',
     })
     const { rerender } = render(<TaskCard {...base} useSettings={loading} />)
     expand()

@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
-import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand'
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm/src/brand.ts'
 import type {
   SessionAssistantStreamBaseline, SessionAssistantStreamFrame,
 } from '@deepseek-ai/dsh-api-session-controller/types'

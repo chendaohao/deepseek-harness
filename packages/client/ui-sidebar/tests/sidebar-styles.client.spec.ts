@@ -150,6 +150,7 @@ describe('SidebarRoot.module.css', () => {
     expect(declarations('.collapsed .footArea')?.get('flex-direction')).toBe('column')
     expect(declarations('.collapsed .footArea')?.get('flex-wrap')).toBe('nowrap')
     expect(css).toMatch(/\.collapsed \.footerActions\s*\{\s*order:\s*-1;\s*}/)
+  })
 
   it('fades the New Session row through its slot anchor without reaching into either button', () => {
     // The row renders its content through the HOC slot, so the renderer's

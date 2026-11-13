@@ -48,6 +48,9 @@ const snapshot = {
   writable: true,
   base: {},
   user: {},
+  writeRefusal: undefined,
+  writeFailure: undefined,
+  mode: 'host' as const,
 }
 function Fixture({
   save,

@@ -14,5 +14,6 @@ export interface ConnectionIndexResponse {
 }
 
 export type { ConnectionTrustRequest }
+export type { ConnectionAuthenticationVerdict } from '@deepseek-ai/dsh-client-connection'
 /** Forwarded interaction participation for one API connection. */
 export type ConnectionInteractions = 'answer' | 'none'

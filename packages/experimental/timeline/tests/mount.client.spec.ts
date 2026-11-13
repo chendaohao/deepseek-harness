@@ -54,7 +54,7 @@ it('mounts and disposes the Timeline surfaces with session-owned actions and set
     const using = vi.fn().mockRejectedValue(new Error('Open session for an edit'))
     const mutate = vi.fn().mockResolvedValue(true)
     const ready: ConfigFormSnapshot<Config> = {
-      status: 'ready', value: liveConfig(Config()), revision: 7, writable: true, base: {}, user: {},
+      status: 'ready', value: liveConfig(Config()), revision: 7, writable: true, base: {}, user: {}, writeRefusal: undefined, writeFailure: undefined, mode: 'host',
     }
     const loading: ConfigFormSnapshot<Config> = { ...ready, status: 'loading', value: undefined }
     const disabled = { ...ready, value: liveConfig(Config({ autoOpenSidebar: false })) }
@@ -235,7 +235,7 @@ async function mountAtWidth(width: number) {
     openTabIn: vi.fn(),
   }
   const form = createSnapshotStore<ConfigFormSnapshot<Config>>({
-    status: 'ready', value: liveConfig(Config()), revision: 1, writable: true, base: {}, user: {},
+    status: 'ready', value: liveConfig(Config()), revision: 1, writable: true, base: {}, user: {}, writeRefusal: undefined, writeFailure: undefined, mode: 'host',
   })
   ctx.provide('locale', new LocaleRuntime(ctx))
   ctx.provide('sidebarRight', sidebar as never)

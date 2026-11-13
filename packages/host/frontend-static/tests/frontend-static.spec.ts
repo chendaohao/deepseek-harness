@@ -265,7 +265,8 @@ describe('real Loader composition', () => {
     const loaded = await loadComposition()
     const server = loaded.webServer
     const port = server.port
-    const launchUrl = loaded.connection.authenticatedUrl(`http://127.0.0.1:${String(port)}`)
+    const auth = await BrowserAuth.create(loaded[Context.root], loaded.credentials, 30)
+    const launchUrl = new URL(auth.authenticatedUrl(`http://127.0.0.1:${String(port)}`))
     const exchange = await fetch(launchUrl, { redirect: 'manual' })
     const setCookie = exchange.headers.get('set-cookie')
     if (setCookie === null) throw new Error('authenticated frontend did not set a cookie')
@@ -309,6 +310,8 @@ describe('real Loader composition', () => {
       const response = await fetch(`http://127.0.0.1:${String(port)}${path}`, { headers: { cookie } })
       expect(response.status).toBe(200)
       expect(response.headers.get('cache-control')).toBe('public, max-age=3600, must-revalidate')
+    }
+  })
 
   it('uses centralized HTTP admission while public files and in-process reads stay independent', { timeout: 60_000 }, async () => {
     const loaded = await loadComposition()

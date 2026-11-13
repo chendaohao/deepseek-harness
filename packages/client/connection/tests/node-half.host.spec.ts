@@ -529,13 +529,14 @@ describe('connection node half', () => {
     await dispose()
   })
 
-  it('attaches the daily cookie refresh to a rejection call that owns a response', async () => {
+  it('admits a valid browser cookie across a UTC day without a refresh header', async () => {
     vi.useFakeTimers()
-    // Issue the browser cookie on an earlier UTC day, then present it on the
-    // next one: the fence admits it and the refresh must reach the response.
+    // Credential verifiers own their credentials and cannot attach response
+    // headers, so crossing a UTC day no longer mints a Set-Cookie here; the
+    // browser-token index exchange remains the refresh point.
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'))
-    const { connection, dispose } = await mounted()
-    const cookie = browserCookie(connection, '127.0.0.1:3080')
+    const { ctx, connection, dispose } = await mounted()
+    const cookie = await browserCookie(ctx, '127.0.0.1:3080')
     vi.setSystemTime(new Date('2026-08-25T00:00:00.000Z'))
     const headers: Record<string, string> = {}
     try {
@@ -543,9 +544,7 @@ describe('connection node half', () => {
         fakeRequest({ host: '127.0.0.1:3080', cookie }),
         (name, value) => { headers[name] = value },
       )).toBeUndefined()
-      expect(headers['set-cookie']).toContain('Max-Age=2592000')
-      // The upgrade path owns no response and therefore drops the refresh.
-      expect(connection.requestRejection(fakeRequest({ host: '127.0.0.1:3080', cookie }))).toBeUndefined()
+      expect(headers['set-cookie']).toBeUndefined()
     } finally {
       await dispose()
     }
@@ -611,12 +610,12 @@ describe('connection node half', () => {
     const ctx = new Context()
     const routes: WebRoute[] = []
     provideBrowserCredentials(ctx)
-    ctx.provide('webServer', fakeHttpServer(routes, []) as WebServer)
+    ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
     const fiber = ctx.plugin({ inject: [...inject], apply })
     try {
       await fiber.await()
       const connection = ctx.get('connection') as HostConnectionHandle
-      const cookie = browserCookie(connection, '127.0.0.1:3080')
+      const cookie = await browserCookie(ctx, '127.0.0.1:3080')
       const remove = connection.rpc.handle('/rpc', async () => ({ ok: true, value: null }))
       const route = routes.find(candidate => candidate.path === '/rpc')!
       vi.setSystemTime(new Date('2026-08-25T00:00:00.000Z'))
@@ -626,15 +625,14 @@ describe('connection node half', () => {
         cookie,
       }, '/rpc/any', {
         type: 'client-request',
-        rpcId: RpcId('rpc-refresh'),
+        rpcId: brandString<RpcId>('rpc-refresh'),
         method: 'goals/create',
         payload: { args: {} },
       } satisfies ClientRequest), result.response)
       expect(result.state.status).toBe(200)
-      // The route attaches the refresh with appendHeader, so read it back
-      // through the response recorder's own header view.
-      const refreshed = result.response.getHeader('set-cookie')
-      expect(refreshed).toContain('Max-Age=2592000')
+      // Credential verifiers cannot attach response headers, so a due refresh
+      // no longer lands on the channel response (see requestRejection above).
+      expect(result.response.getHeader('set-cookie')).toBeUndefined()
       await remove()
     } finally {
       await fiber.dispose()
