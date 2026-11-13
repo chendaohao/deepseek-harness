@@ -156,11 +156,25 @@ Host `ctx.connection` members consumed by transport-independent adapters.
 createSharedFetchHandler(channel: '/api'): ConnectionFetchHandler
 
 /**
- * Apply Host/Origin checks and admit the first live Peer returned by a registered credential verifier.
+ * Apply Connection's Host/Origin checks and credential verification to
+ * another Web route.
  * @param request - request headers from the HTTP or upgrade request.
+ * @param appendHeader - accepted for interface compatibility; credential
+ *   verifiers own their credentials and cannot attach response headers, so
+ *   no cookie refresh rides this path (the index exchange still refreshes).
+ * @returns rejection status, or undefined when the route may accept the request.
+ */
+requestRejection( request: ConnectionTrustRequest, appendHeader?: (name: 'set-cookie', value: string) => void, ): ConnectionRequestRejection
+
+/**
+ * Admit an HTTP request against its registered credential verifiers and live Peer.
+ * @param request - request headers from the HTTP or upgrade request.
+ * @param appendHeader - accepted for interface compatibility; credential
+ *   verifiers own their credentials and cannot attach response headers, so
+ *   no cookie refresh rides this path (the index exchange still refreshes).
  * @returns the credential's Peer, or the rejection status.
  */
-admit(request: ConnectionTrustRequest): PeerAdmission
+admit( request: ConnectionTrustRequest, appendHeader?: (name: 'set-cookie', value: string) => void, ): PeerAdmission
 
 /**
  * Create an independent in-process Peer, disposed with the Context that read `ctx.connection`.
