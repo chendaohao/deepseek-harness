@@ -81,7 +81,34 @@ interface CompactionResult {
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` 暴露 `compactIfNeeded(agent, trigger, signal)` 以执行自动 `pressure` 或 `context-overflow` 策略，暴露 `compactNow(agent, signal)` 以便即使未达到压力也对空闲会话进行一次有效缩减，还针对显式、两端均包含的 surface 范围暴露 `compactRegion(...)`。`compactNow()` 作为轮次之间的 agent maintenance 运行；没有有效范围时返回 `null` 且不写入；在摘要前记录独立的 `turn: null` 标记对，并在后续排队提示词能够从新表层派生前 flush 已闭合尝试。每个后端都使用 `compactCheckpointSource(compactionId, sourceCommandId?)` 创建替换用 `user/message` 的源；client 与 wire 消费方从无 Cordis 的 `@deepseek-ai/dsh-compaction/checkpoint` 子路径导入该构造函数、`CompactionCheckpointSource` 和 `isCompactCheckpointSource()`，包根则为 host 消费方重新导出它们。必填的事务身份会关联替换检查点，而该判定函数使检查点识别不依赖任一特定后端。实现必须把传入的 signal 转发给摘要流程。该 seam 不拥有计价 API：单例 [`ctx.tokenMeter`](token-meter.zh.md) 直接拥有估算与回放，而 `dsh-compaction-basic` 拥有保留策略、事件排序、按路由执行的摘要调用及其配置。
+后端可以暴露当前压力与精确的自动压缩阈值，而不启动压缩。默认实现报告 `unsupported`；提供方还可以报告无法解析的路由或缺失的模型窗口。
+
+```ts type-equiv
+/** A read-only pressure snapshot, or the reason its threshold cannot be resolved. */
+type CompactionPressure =
+  | {
+    readonly status: 'available'
+    /** Exact provider and model route measured. */
+    readonly provider: string
+    readonly model: string
+    /** Current request pressure after the latest committed Session events. */
+    readonly currentTokens: number
+    /** Adapter-declared full context capacity. */
+    readonly contextWindow: number
+    /** Provider-specific automatic pressure threshold after output and headroom reservations. */
+    readonly compactionThresholdTokens: number
+  }
+  | {
+    readonly status: 'unavailable'
+    /** Stable reason no pressure threshold is available. */
+    readonly reason: 'unsupported' | 'route-unavailable' | 'context-window-unavailable'
+    /** Route facts known despite the unavailable measurement. */
+    readonly provider?: string
+    readonly model?: string
+  }
+```
+
+`CompactionEngine` 暴露 `compactIfNeeded(agent, trigger, signal)` 以执行自动 `pressure` 或 `context-overflow` 策略，暴露 `compactNow(agent, signal)` 以便即使未达到压力也对空闲会话进行一次有效缩减，还针对显式、两端均包含的 surface 范围暴露 `compactRegion(...)`。`compactNow()` 作为轮次之间的 agent maintenance 运行；没有有效范围时返回 `null` 且不写入；在摘要前记录独立的 `turn: null` 标记对，并在后续排队提示词能够从新表层派生前 flush 已闭合尝试。每个后端都使用 `compactCheckpointSource(compactionId, sourceCommandId?)` 创建替换用 `user/message` 的源；client 与 wire 消费方从无 Cordis 的 `@deepseek-ai/dsh-compaction/checkpoint` 子路径导入该构造函数、`CompactionCheckpointSource` 和 `isCompactCheckpointSource()`，包根则为 host 消费方重新导出它们。必填的事务身份会关联替换检查点，而该判定函数使检查点识别不依赖任一特定后端。实现必须把传入的 signal 转发给摘要流程。`measurePressure(agent, signal)` 是只读的压力与阈值查询；它不剪枝、不追加 Session 事件，也不启动压缩。单例 [`ctx.tokenMeter`](token-meter.zh.md) 继续拥有通用估算与回放，而 `dsh-compaction-basic` 拥有保留策略、事件排序、按路由执行的摘要调用及其配置。
 
 预期的手动失败使用 `ManualCompactionErrorCode`：
 
@@ -147,6 +174,18 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 Abstract compaction service. Implementations own trigger policy, retention, and summarization, and may consume a separate measurement service. A successful run replaces the selected surface span with one summary node and prevents concurrent compaction of the same session. The replacement user message uses compactCheckpointSource with the transaction identity so consumers recognize and correlate it independently of the backend. Load one implementation per context as `ctx.compaction`.
 
 ```ts cordis-catalog
+/**
+ * Read current request pressure and the backend's automatic compaction threshold
+ * without pruning, appending Session events, or starting compaction. The default
+ * reports an unsupported backend. Providers that resolve model metadata forward
+ * the caller's signal and propagate adapter failures rather than reporting them
+ * as an unavailable measurement.
+ * @param agent - agent whose current surface and route are measured.
+ * @param signal - optional cancellation for adapter-owned metadata lookup.
+ * @returns current pressure and threshold, or why they are unavailable.
+ */
+measurePressure(agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionPressure>
+
 /**
  * Consider automatic compaction for one explicit trigger. Pressure policy
  * uses the latest durable routed request, while context-overflow policy may

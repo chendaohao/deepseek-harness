@@ -41,7 +41,7 @@ const SIGNAL = new AbortController().signal
 const MODEL = 'test-model'
 
 class ContextAdapter extends LlmAdapter {
-  constructor(private readonly contextWindow: number) {
+  constructor(private readonly contextWindow: number, private readonly defaultMaxTokens?: number) {
     super()
   }
 
@@ -51,6 +51,7 @@ class ContextAdapter extends LlmAdapter {
       id: model,
       name: model,
       context: { contextWindow: this.contextWindow },
+      ...this.defaultMaxTokens === undefined ? {} : { defaultMaxTokens: this.defaultMaxTokens },
     })
   }
 
@@ -79,21 +80,25 @@ class RoutedContextAdapter extends LlmAdapter {
   }
 }
 
-function createContext(contextWindow = 1_000): Context {
+function createContext(contextWindow = 1_000, defaultMaxTokens?: number): Context {
   const ctx = new Context()
   void new LlmRuntime(ctx)
   // The registry is a required injection of TokenMeter (its three
   // projection units register in the constructor); mount it synchronously.
   new SessionProjectionRegistry(ctx)
   void new TokenMeter(ctx)
-  ctx.llm.registerAdapter([MODEL, 'actual', 'unlisted-provider'], new ContextAdapter(contextWindow))
+  ctx.llm.registerAdapter([MODEL, 'actual', 'unlisted-provider'], new ContextAdapter(contextWindow, defaultMaxTokens))
   return ctx
 }
 
-function agent(session: Session, model?: string): Agent {
+function agent(session: Session, model?: string, maxTokens?: number): Agent {
   return {
     session,
-    options: model === undefined ? {} : { provider: model, model },
+    options: model === undefined ? {} : {
+      provider: model,
+      model,
+      ...maxTokens === undefined ? {} : { maxTokens },
+    },
   } as Agent
 }
 
@@ -306,6 +311,118 @@ async function compactIfNeeded(
 ): Promise<CompactionResult | null> {
   return compact.compactIfNeeded(agent(session, model), trigger, SIGNAL)
 }
+
+describe('read-only pressure measurement', () => {
+  it('uses the latest route and model policy without changing the Session', async () => {
+    const ctx = createContext(1_000)
+    onTestFinished(() => ctx.fiber.dispose())
+    const compact = service({
+      auto: false,
+      headroomTokens: 0,
+      modelPolicies: [{ provider: MODEL, model: MODEL, thresholdRatio: 0.5, headroomTokens: 100 }],
+    }, ctx)
+    const session = conversation(2)
+    const before = session.snapshotEvents()
+
+    const pressure = await compact.measurePressure(agent(session), SIGNAL)
+
+    expect(pressure).toEqual({
+      status: 'available',
+      provider: MODEL,
+      model: MODEL,
+      currentTokens: ctx.tokenMeter.measure(session).totalTokens,
+      contextWindow: 1_000,
+      compactionThresholdTokens: 500,
+    })
+    expect(session.snapshotEvents()).toEqual(before)
+  })
+
+  it('uses route options and the adapter output reservation before the first request', async () => {
+    const ctx = createContext(1_000, 100)
+    onTestFinished(() => ctx.fiber.dispose())
+    const compact = service({ auto: false, headroomTokens: 0, thresholdRatio: 1 }, ctx)
+    const session = Session.create(SessionId('pressure-before-first-request'))
+
+    expect(await compact.measurePressure(agent(session, MODEL), SIGNAL)).toEqual({
+      status: 'available',
+      provider: MODEL,
+      model: MODEL,
+      currentTokens: 0,
+      contextWindow: 1_000,
+      compactionThresholdTokens: 900,
+    })
+
+    const explicit = Session.create(SessionId('pressure-with-explicit-output-cap'))
+    expect(await compact.measurePressure(agent(explicit, MODEL, 50), SIGNAL)).toMatchObject({
+      status: 'available', compactionThresholdTokens: 950,
+    })
+  })
+
+  it('reports a missing route instead of measuring it as zero pressure', async () => {
+    const ctx = createContext()
+    onTestFinished(() => ctx.fiber.dispose())
+    const compact = service({ auto: false }, ctx)
+    const session = Session.create(SessionId('pressure-without-route'))
+
+    expect(await compact.measurePressure(agent(session), SIGNAL)).toEqual({
+      status: 'unavailable', reason: 'route-unavailable',
+    })
+  })
+
+  it('reports a missing model window with the resolved route', async () => {
+    const ctx = createContext()
+    onTestFinished(() => ctx.fiber.dispose())
+    ctx.llm.registerAdapter(['no-window'], new RoutedContextAdapter({}))
+    const compact = service({ auto: false }, ctx)
+    const session = Session.create(SessionId('pressure-without-window'))
+
+    expect(await compact.measurePressure(agent(session, 'no-window'), SIGNAL)).toEqual({
+      status: 'unavailable', reason: 'context-window-unavailable', provider: 'no-window', model: 'no-window',
+    })
+  })
+
+  it('keeps pressure configuration failures typed for tool callers', async () => {
+    const ctx = createContext(1_000, 1_000)
+    onTestFinished(() => ctx.fiber.dispose())
+    const compact = service({ auto: false }, ctx)
+    const session = Session.create(SessionId('pressure-without-message-budget'))
+
+    await expect(compact.measurePressure(agent(session, MODEL), SIGNAL)).rejects.toMatchObject({
+      name: 'TargetPressureConfigError', code: 'COMPACTION_PRESSURE_CONFIG',
+    })
+  })
+
+  it('keeps the captured route and output reservation together during model lookup', async () => {
+    const ctx = createContext()
+    onTestFinished(() => ctx.fiber.dispose())
+    const adapter = new ContextAdapter(1_000)
+    const resolveModel = adapter.resolveModel.bind(adapter)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    vi.spyOn(adapter, 'resolveModel').mockImplementation(async (provider, model) => {
+      await gate
+      return resolveModel(provider, model)
+    })
+    ctx.llm.registerAdapter(['deferred'], adapter)
+    const compact = service({ auto: false, headroomTokens: 0, thresholdRatio: 1 }, ctx)
+    const session = conversation(1)
+    session.append('request/header', {
+      header: { config: { provider: 'deferred', model: 'deferred', maxTokens: 100 } },
+      reason: 'change',
+    })
+
+    const pending = compact.measurePressure(agent(session), SIGNAL)
+    session.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL } },
+      reason: 'change',
+    })
+    release()
+
+    expect(await pending).toMatchObject({
+      status: 'available', provider: 'deferred', model: 'deferred', compactionThresholdTokens: 900,
+    })
+  })
+})
 
 describe('compact configuration and defaults', () => {
   it('uses low-friction service-wide defaults', () => {

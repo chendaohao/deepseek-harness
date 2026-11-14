@@ -7,7 +7,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
-import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+import type { CompactionPressure, CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
@@ -137,6 +137,40 @@ export class BasicCompactionEngine extends CompactionEngine {
     super(ctx)
     this.config = resolveConfig(config)
     if (this.config.auto) this._registerAutomaticCompaction()
+  }
+
+  /**
+   * Measure the latest routed surface against the same model-specific pressure
+   * policy used by automatic compaction, without pruning or Session writes.
+   * @param agent - live agent whose surface and current route are measured.
+   * @param signal - optional cancellation forwarded to adapter model resolution.
+   * @returns the current pressure snapshot, or an unavailable route/capacity result.
+   */
+  override async measurePressure(agent: Agent, signal?: AbortSignal): Promise<CompactionPressure> {
+    const header = agent.session.requestHeader()
+    const target = conversationTarget(agent)
+    if (target === undefined) return { status: 'unavailable', reason: 'route-unavailable' }
+    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    if (info.context === undefined) {
+      return { status: 'unavailable', reason: 'context-window-unavailable', ...target }
+    }
+    const policy = resolveTargetPolicy(this.config, target)
+    const reservedTokens = header === undefined
+      ? agent.options.maxTokens ?? info.defaultMaxTokens ?? 0
+      : reservedCompletionTokens(header, info.defaultMaxTokens)
+    const spec = resolveCompactSpec(
+      policy,
+      info.context.contextWindow,
+      reservedTokens,
+    )
+    const measurement = this.ctx.tokenMeter.measure(agent.session, header)
+    return {
+      status: 'available',
+      ...target,
+      currentTokens: measurement.totalTokens,
+      contextWindow: spec.contextWindow,
+      compactionThresholdTokens: spec.thresholdTokens,
+    }
   }
 
   /**

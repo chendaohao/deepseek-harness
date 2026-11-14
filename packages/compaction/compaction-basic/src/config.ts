@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-compaction-basic/config
  */
 
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type {
@@ -50,13 +51,13 @@ const MODEL_POLICY_KEYS: ReadonlySet<string> = new Set([
 ])
 
 /** Target-specific pressure configuration failure eligible for warning suppression. */
-export class TargetPressureConfigError extends Error {
+export class TargetPressureConfigError extends HarnessError {
   /**
    * @param targetKey - exact provider/model route used as the warning key.
    * @param message - actionable configuration failure detail.
    */
   constructor(readonly targetKey: string, message: string) {
-    super(message)
+    super(message, 'COMPACTION_PRESSURE_CONFIG')
   }
 }
 

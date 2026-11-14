@@ -1494,6 +1494,11 @@
     },
     {
       "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPressure",
+      "source": "packages/compaction/compaction/src/index.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
       "symbol": "ManualCompactionErrorCode",
       "source": "packages/compaction/compaction/src/index.ts"
     },

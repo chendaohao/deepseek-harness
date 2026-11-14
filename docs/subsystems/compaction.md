@@ -81,7 +81,34 @@ Automatic callers state why policy is running; implementations may treat confirm
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` exposes `compactIfNeeded(agent, trigger, signal)` for automatic `pressure` or `context-overflow` policy, `compactNow(agent, signal)` for one useful idle-session reduction even below pressure, and `compactRegion(...)` for an explicit inclusive surface range. `compactNow()` runs as agent maintenance between turns, returns `null` without writing when no useful range exists, records a standalone `turn: null` bracket before summarization, and flushes a closed attempt before later queued prompts may derive from the new surface. Every backend creates its replacement `user/message` source with `compactCheckpointSource(compactionId, sourceCommandId?)`; client and wire consumers import that constructor, `CompactionCheckpointSource`, and `isCompactCheckpointSource()` from the cordis-free `@deepseek-ai/dsh-compaction/checkpoint` subpath, while the package root re-exports them for host consumers. The required transaction identity correlates the replacement checkpoint, while the predicate keeps recognition independent of any one backend. Implementations must forward the supplied signal to summarization. The seam owns no pricing API: the singleton [`ctx.tokenMeter`](token-meter.md) directly owns estimation and replay, while `dsh-compaction-basic` owns retention, event sequencing, routed summarization calls, and their configuration.
+A backend can expose current pressure and its exact automatic threshold without starting compaction. The default reports `unsupported`; a provider can also report an unresolved route or missing model window.
+
+```ts type-equiv
+/** A read-only pressure snapshot, or the reason its threshold cannot be resolved. */
+type CompactionPressure =
+  | {
+    readonly status: 'available'
+    /** Exact provider and model route measured. */
+    readonly provider: string
+    readonly model: string
+    /** Current request pressure after the latest committed Session events. */
+    readonly currentTokens: number
+    /** Adapter-declared full context capacity. */
+    readonly contextWindow: number
+    /** Provider-specific automatic pressure threshold after output and headroom reservations. */
+    readonly compactionThresholdTokens: number
+  }
+  | {
+    readonly status: 'unavailable'
+    /** Stable reason no pressure threshold is available. */
+    readonly reason: 'unsupported' | 'route-unavailable' | 'context-window-unavailable'
+    /** Route facts known despite the unavailable measurement. */
+    readonly provider?: string
+    readonly model?: string
+  }
+```
+
+`CompactionEngine` exposes `compactIfNeeded(agent, trigger, signal)` for automatic `pressure` or `context-overflow` policy, `compactNow(agent, signal)` for one useful idle-session reduction even below pressure, and `compactRegion(...)` for an explicit inclusive surface range. `compactNow()` runs as agent maintenance between turns, returns `null` without writing when no useful range exists, records a standalone `turn: null` bracket before summarization, and flushes a closed attempt before later queued prompts may derive from the new surface. Every backend creates its replacement `user/message` source with `compactCheckpointSource(compactionId, sourceCommandId?)`; client and wire consumers import that constructor, `CompactionCheckpointSource`, and `isCompactCheckpointSource()` from the cordis-free `@deepseek-ai/dsh-compaction/checkpoint` subpath, while the package root re-exports them for host consumers. The required transaction identity correlates the replacement checkpoint, while the predicate keeps recognition independent of any one backend. Implementations must forward the supplied signal to summarization. `measurePressure(agent, signal)` is the read-only pressure and threshold query; it never prunes, appends Session events, or starts compaction. The singleton [`ctx.tokenMeter`](token-meter.md) continues to own generic estimation and replay, while `dsh-compaction-basic` owns retention, event sequencing, routed summarization calls, and their configuration.
 
 Expected manual failures use `ManualCompactionErrorCode`:
 
@@ -147,6 +174,18 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 Abstract compaction service. Implementations own trigger policy, retention, and summarization, and may consume a separate measurement service. A successful run replaces the selected surface span with one summary node and prevents concurrent compaction of the same session. The replacement user message uses compactCheckpointSource with the transaction identity so consumers recognize and correlate it independently of the backend. Load one implementation per context as `ctx.compaction`.
 
 ```ts cordis-catalog
+/**
+ * Read current request pressure and the backend's automatic compaction threshold
+ * without pruning, appending Session events, or starting compaction. The default
+ * reports an unsupported backend. Providers that resolve model metadata forward
+ * the caller's signal and propagate adapter failures rather than reporting them
+ * as an unavailable measurement.
+ * @param agent - agent whose current surface and route are measured.
+ * @param signal - optional cancellation for adapter-owned metadata lookup.
+ * @returns current pressure and threshold, or why they are unavailable.
+ */
+measurePressure(agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionPressure>
+
 /**
  * Consider automatic compaction for one explicit trigger. Pressure policy
  * uses the latest durable routed request, while context-overflow policy may

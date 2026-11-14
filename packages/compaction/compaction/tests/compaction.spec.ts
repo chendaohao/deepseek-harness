@@ -125,6 +125,9 @@ describe('CompactionEngine seam', () => {
       runMaintenance: task => task(new AbortController().signal),
     }, signal)).toBeNull()
     expect(svc.lastSignal).toBe(signal)
+    expect(await svc.measurePressure(stubAgent(session), signal)).toEqual({
+      status: 'unavailable', reason: 'unsupported',
+    })
   })
 
   it('compaction/* events merge into SessionEventMap and are log-only', async () => {

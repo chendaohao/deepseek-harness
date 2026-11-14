@@ -703,6 +703,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Abstract compaction service. Implementations own trigger policy, retention, and summarization, and may consume a separate measurement service. A successful run replaces the selected surface span with one summary node and prevents concurrent compaction of the same session. The replacement user message uses compactCheckpointSource with the transaction identity so consumers recognize and correlate it independently of the backend. Load one implementation per context as `ctx.compaction`.',
     methods: [
       {
+        signature: 'measurePressure(agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionPressure>',
+        description: 'Read current request pressure and the backend\'s automatic compaction threshold without pruning, appending Session events, or starting compaction. The default reports an unsupported backend. Providers that resolve model metadata forward the caller\'s signal and propagate adapter failures rather than reporting them as an unavailable measurement.',
+        parameters: [{ name: 'agent', description: 'agent whose current surface and route are measured.' }, { name: 'signal', description: 'optional cancellation for adapter-owned metadata lookup.' }],
+        returns: 'current pressure and threshold, or why they are unavailable.',
+      },
+      {
         signature: 'abstract compactIfNeeded( agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal, ): Promise<CompactionResult | null>',
         description: 'Consider automatic compaction for one explicit trigger. Pressure policy uses the latest durable routed request, while context-overflow policy may force a useful balanced reduction even below the normal threshold. Return `null` when no safe range can be compacted. A single oversized retained unit or request envelope cannot be repaired through surface compaction.',
         parameters: [{ name: 'agent', description: 'agent context owning the session surface and routing options.' }, { name: 'trigger', description: 'normal pressure or provider-confirmed context overflow.' }, { name: 'signal', description: 'cancellation signal; model-backed implementations must forward it.' }],
@@ -6437,6 +6443,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CompactionId',
     declaration: 'export type CompactionId = Branded<\'CompactionId\'>;',
+  },
+  {
+    name: 'CompactionPressure',
+    declaration: 'export type CompactionPressure = {\n    readonly status: \'available\';\n    readonly provider: string;\n    readonly model: string;\n    readonly currentTokens: number;\n    readonly contextWindow: number;\n    readonly compactionThresholdTokens: number;\n} | {\n    readonly status: \'unavailable\';\n    readonly reason: \'unsupported\' | \'route-unavailable\' | \'context-window-unavailable\';\n    readonly provider?: string;\n    readonly model?: string;\n};',
   },
   {
     name: 'CompactionResult',

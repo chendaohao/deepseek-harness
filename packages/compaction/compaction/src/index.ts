@@ -31,6 +31,29 @@ declare module '@deepseek-ai/dsh-llm' {
 /** Why automatic policy is asking a backend to consider compaction. */
 export type CompactionTrigger = 'pressure' | 'context-overflow'
 
+/** A read-only pressure snapshot, or the reason its threshold cannot be resolved. */
+export type CompactionPressure =
+  | {
+    readonly status: 'available'
+    /** Exact provider and model route measured. */
+    readonly provider: string
+    readonly model: string
+    /** Current request pressure after the latest committed Session events. */
+    readonly currentTokens: number
+    /** Adapter-declared full context capacity. */
+    readonly contextWindow: number
+    /** Provider-specific automatic pressure threshold after output and headroom reservations. */
+    readonly compactionThresholdTokens: number
+  }
+  | {
+    readonly status: 'unavailable'
+    /** Stable reason no pressure threshold is available. */
+    readonly reason: 'unsupported' | 'route-unavailable' | 'context-window-unavailable'
+    /** Route facts known despite the unavailable measurement. */
+    readonly provider?: string
+    readonly model?: string
+  }
+
 /** Expected failure classes for an explicit idle-session compaction request. */
 export type ManualCompactionErrorCode =
   | 'busy'
@@ -119,6 +142,22 @@ declare module '@deepseek-ai/cordis' {
 export abstract class CompactionEngine extends Service {
   constructor(ctx: Context) {
     super(ctx, 'compaction')
+  }
+
+  /**
+   * Read current request pressure and the backend's automatic compaction threshold
+   * without pruning, appending Session events, or starting compaction. The default
+   * reports an unsupported backend. Providers that resolve model metadata forward
+   * the caller's signal and propagate adapter failures rather than reporting them
+   * as an unavailable measurement.
+   * @param agent - agent whose current surface and route are measured.
+   * @param signal - optional cancellation for adapter-owned metadata lookup.
+   * @returns current pressure and threshold, or why they are unavailable.
+   */
+  measurePressure(agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionPressure> {
+    void agent
+    void signal
+    return Promise.resolve({ status: 'unavailable', reason: 'unsupported' })
   }
 
   /**
