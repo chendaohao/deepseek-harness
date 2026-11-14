@@ -123,6 +123,8 @@ cat >"$FORK_ALIAS_BLOCK_FILE" <<'EOF'
       "@deepseek-ai/dsh-tool-subagent/worker-route-settings": ["./packages/subagent/tool-subagent/src/worker-route-settings.ts"],
       "@deepseek-ai/dsh-tool-subagent/route-settings-registry": ["./packages/subagent/tool-subagent/src/route-settings-registry.ts"],
       "@deepseek-ai/dsh-tool-subagent/route-presets": ["./packages/subagent/tool-subagent/src/route-presets.ts"],
+      "@deepseek-ai/dsh-crew/types": ["./packages/bundle/crew/src/types.ts"],
+      "@deepseek-ai/dsh-crew/formation": ["./packages/bundle/crew/src/formation.ts"],
 EOF
 
 # One hint per hand-resolved path prefix; printed with the manual queue.
@@ -314,6 +316,7 @@ done <<'EOF'
 "@deepseek-ai/dsh-mcp-client/src/*"
 "@deepseek-ai/dsh-client-ui-remote"
 "@deepseek-ai/dsh-tool-subagent/worker-route-settings"
+"@deepseek-ai/dsh-crew/formation"
 EOF
 
 git add -u

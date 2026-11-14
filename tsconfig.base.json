@@ -432,6 +432,8 @@
       "@deepseek-ai/dsh-tool-subagent/worker-route-settings": ["./packages/subagent/tool-subagent/src/worker-route-settings.ts"],
       "@deepseek-ai/dsh-tool-subagent/route-settings-registry": ["./packages/subagent/tool-subagent/src/route-settings-registry.ts"],
       "@deepseek-ai/dsh-tool-subagent/route-presets": ["./packages/subagent/tool-subagent/src/route-presets.ts"],
+      "@deepseek-ai/dsh-crew/types": ["./packages/bundle/crew/src/types.ts"],
+      "@deepseek-ai/dsh-crew/formation": ["./packages/bundle/crew/src/formation.ts"],
       // BEGIN generated package aliases — pnpm run gen-tsconfig-paths
       "@deepseek-ai/dsh-acp": ["./packages/acp/acp/src"],
       "@deepseek-ai/dsh-acp-app": ["./packages/bundle/acp-app/src"],
