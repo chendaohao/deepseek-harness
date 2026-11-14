@@ -84,6 +84,26 @@
       }
     },
     {
+      "name": "crew_context",
+      "description": "Read a same-tree agent's current context pressure before sending another task. Returns continue, handoff, recover, or unavailable with token counts when available. This advisory snapshot never changes the target session.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": "string",
+            "description": "Name of another agent in your subagent tree, as shown by list_agents."
+          },
+          "nextPrompt": {
+            "type": "string",
+            "description": "Exact continuation text to include in projected pressure. Omit to evaluate only current pressure."
+          }
+        },
+        "required": [
+          "agent"
+        ]
+      }
+    },
+    {
       "name": "crew_git",
       "description": "Run one allowlisted Git operation directly with literal arguments, without a shell. Use for Crew commander Git reads and approved Git writes. Shell expansion and command-execution options are not available. A Git non-zero exit is returned with exitCode, stdout, and stderr; validation, launch, cancellation, and cleanup failures remain tool errors.",
       "parameters": {

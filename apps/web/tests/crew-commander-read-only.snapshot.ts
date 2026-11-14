@@ -27,7 +27,7 @@ const MODE = webSnapshotMode()
  * writer or executor.
  */
 const COMMANDER_TOOLS = [
-  'ask_user_question', 'create_goal', 'crew_git', 'get_goal', 'glob', 'grep', 'interrupt_agent',
+  'ask_user_question', 'create_goal', 'crew_context', 'crew_git', 'get_goal', 'glob', 'grep', 'interrupt_agent',
   'list_agents', 'planner', 'present', 'read', 'read_image', 'reviewer', 'send_message', 'skill',
   'todo_write', 'update_goal', 'wait_agent', 'web_fetch', 'web_search', 'worker',
 ]
@@ -110,14 +110,41 @@ describe('Crew commander read-only composition', () => {
     expect(prompt).toContain('A closing message is not completion evidence')
     expect(prompt).toContain('Unknown mutation effects block retry and dependent work until verified')
     expect(prompt).not.toContain('Start a fresh worker for a new acceptance objective or phase')
-    // Automatic compaction and the terminal-failure boundary.
-    expect(prompt).toContain('Let automatic compaction continue an unfinished objective')
+    // Context checks are available when continuation pressure is uncertain.
+    expect(prompt).toContain('When continuation context pressure is uncertain, call `crew_context`')
+    expect(prompt).toContain('`unavailable` means no pressure decision is available, not permission to continue silently')
+    expect(prompt).toContain('Prefer the `crew_context` handoff point while a worker\'s context remains relevant')
     expect(prompt).toContain('Do not automatically resume a budget-stopped or terminal quota/auth-failed worker.')
-    // Local checkpoints remain distinct from final delivery when a reviewer is unavailable.
+    expect(prompt).toContain('When no independent work remains, report unsettled roles and end the turn instead of polling `wait_agent`')
+    expect(prompt).toContain('After one `wait_agent` timeout without new input, Crew refuses another wait in that turn')
+    // Delivery review is independent of planning; local checkpoints remain distinct from final delivery.
+    expect(prompt).toContain('requires a reviewer delivery audit before you report completion, push, or publish, even when no planner ran.')
     expect(prompt).toContain('A user-requested local checkpoint commit may proceed after its scope and validation are verified; it is not final delivery.')
     expect(prompt).toContain('No delivery PASS: do not push, publish, or call the work complete.')
     expect(prompt).toContain('every completion report must state that independent review did not run')
   })
+
+  it('refuses a second empty wait through the mounted commander preset', async () => {
+    const waitHandle = await scaffold.ctx.agents.create({
+      sessionId: SessionId('crew-commander-empty-wait'),
+      meta: { cwd: scaffold.workspaceCwd, agentPreset: 'crew' },
+      agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      setup: agentCtx => scaffold.ctx.agentPresets.mount(agentCtx, 'crew').then(() => undefined),
+    })
+    try {
+      const run = (callId: string) => executeModelToolFixture(waitHandle.agent.ctx, {
+        callId: ToolCallId(callId), name: 'wait_agent', arguments: { timeout_ms: 10_000 },
+        agent: waitHandle.agent, signal: new AbortController().signal,
+      })
+      expect(await run('crew-wait-first')).toMatchObject({ isError: false, value: { timedOut: true } })
+      expect(await run('crew-wait-second')).toMatchObject({
+        isError: true,
+        error: { info: { name: 'CrewWaitError', code: 'CREW_WAIT_REPEATED_TIMEOUT' } },
+      })
+    } finally {
+      await waitHandle.dispose()
+    }
+  }, 20_000)
 
   it('executes a configured Git write through the mounted preset with approval disabled', async () => {
     const git = promisify(execFile)

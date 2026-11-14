@@ -132,6 +132,17 @@ describe('crew model-visible persona rules', () => {
     expect(commander).not.toContain('contested design')
   })
 
+  it('requires delivery review without making it depend on a planner round', () => {
+    expect(commander).toContain(
+      'Any batch that changed files, merged branches, or ran implementation commands requires a reviewer delivery audit '
+      + 'before you report completion, push, or publish, even when no planner ran.',
+    )
+    expect(commander).toContain(
+      'Bind the audit to the acceptance criteria, final diff, implementation report, and verification artifacts.',
+    )
+    expect(commander).toContain('A user-requested local checkpoint commit may proceed')
+  })
+
   it('leaves the planner tool description purpose-only', () => {
     const description = delegationRoleDescription(rows, 'preset-crew', 'tool-subagent-planner')
     expect(description).not.toContain('contested design')
@@ -246,6 +257,12 @@ describe('crew model-visible persona rules', () => {
     expect(commander).toContain('if it misses the acceptance criteria, `send_message` the same role to keep fixing')
   })
 
+  it('ends the turn instead of polling after an empty wait', () => {
+    expect(commander).toContain('When no independent work remains, report unsettled roles and end the turn instead of polling `wait_agent`')
+    expect(commander).toContain('After one `wait_agent` timeout without new input, Crew refuses another wait in that turn')
+    expect(commander).toContain('call `list_agents` once only if state is uncertain, otherwise end the turn.')
+  })
+
   it('fixes plan revisions and re-audits to the delta instead of the whole document', () => {
     expect(planner).toContain('Write the revision as a delta (hard requirement):')
     expect(planner).toContain('`## Revision <n>` section listing one line per edit')
@@ -255,9 +272,14 @@ describe('crew model-visible persona rules', () => {
     expect(reviewer).toContain('A full re-read of an unchanged document buys no new evidence')
   })
 
-  it('pins automatic compaction to the same unfinished objective and leaves replacement to the recovery rule', () => {
-    expect(commander).toContain('Let automatic compaction continue an unfinished objective when the worker\'s context remains relevant.')
-    expect(commander).toContain('Do not compact merely to reuse a worker for a new objective; hand off the report and start fresh.')
+  it('uses context checks when pressure is uncertain and keeps automatic compaction as the exception fallback', () => {
+    expect(commander).toContain('When continuation context pressure is uncertain, call `crew_context` with the exact proposed message as `nextPrompt`')
+    expect(commander).toContain('`handoff` is an additional fresh-worker condition for the same objective')
+    expect(commander).toContain('`recover` forbids messaging that worker and uses existing artifacts')
+    expect(commander).toContain('`unavailable` means no pressure decision is available, not permission to continue silently')
+    expect(commander).toContain('Prefer the `crew_context` handoff point while a worker\'s context remains relevant; automatic compaction is only an exception fallback.')
+    expect(commander).toContain('Never compact merely to reuse a worker for a new objective; hand off the report and start fresh.')
+    expect(commander).not.toContain('Before every otherwise-eligible `send_message` continuation')
     expect(commander).not.toContain('Before replacing a running worker, stop or settle it and inspect its artifacts and background jobs.')
   })
 })

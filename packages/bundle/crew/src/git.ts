@@ -1,6 +1,7 @@
 /**
- * Crew commander's structured Git tool. The model selects one fixed Git
- * operation and literal argv values; no shell parses the request. By default,
+ * Crew commander's structured Git, context-pressure, and empty-wait policy. For Git, the
+ * commander selects one fixed operation and literal argv values; no shell parses
+ * the request. By default,
  * mutating operations use the shared approval pipeline before a process starts.
  * @module @deepseek-ai/dsh-crew/git
  */
@@ -15,13 +16,15 @@ import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import { registerCrewContext } from './context.ts'
+import { registerCrewWaitPolicy } from './wait-policy.ts'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'crew-git'
-/** Services required by the structured Git tool. */
+/** Services required by Git execution; context reads resolve their caller and target services per call. */
 export const inject = ['tools', 'subprocess', 'workingDirectory', 'sandbox', 'sandboxPolicy']
 
-/** Runtime configuration for the Crew Git tool. */
+/** Runtime configuration for the Crew commander tools. */
 export interface Config {
   /**
    * Whether Git mutations require per-operation user approval. Disable only for
@@ -34,6 +37,8 @@ export interface Config {
   maxOutputBytes?: number
   /** Managed-process termination grace in milliseconds. */
   graceMs?: number
+  /** Fraction of a target's compaction threshold where crew_context recommends handoff. Defaults to 0.85. */
+  contextHandoffRatio?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -41,6 +46,7 @@ export const Config: z<Config> = z.object({
   timeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(120_000),
   maxOutputBytes: z.number().step(1).min(1).default(256 * 1024),
   graceMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(3_000),
+  contextHandoffRatio: z.number().min(0).max(1).default(0.85),
 })
 
 const READ_OPERATIONS = ['status', 'diff', 'log', 'show', 'ls-files', 'rev-parse', 'rev-list'] as const
@@ -379,13 +385,15 @@ function mutatingCall(operation: Operation | undefined, args: readonly string[] 
   return operation === 'branch' && branchForm(args).kind !== 'query'
 }
 
-/** Install the commander's structured Git tool and its configurable write-operation approval rule.
+/** Install the commander's structured Git, context-pressure, empty-wait, and Git write policies.
  * @param ctx - Crew preset context owning the tool and approval registrations.
  * @param config - Tool settings; omitted fields use the validated defaults.
- * @returns after both registrations are active.
+ * @returns after the registrations are active.
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const resolved = Config(config) as Required<Config>
+  registerCrewContext(ctx, resolved.contextHandoffRatio)
+  registerCrewWaitPolicy(ctx)
 
   /** Run one Git process to completion and release its process range before returning.
    * Reads supply command-local program/signature overrides; writes leave `configEnv` empty.

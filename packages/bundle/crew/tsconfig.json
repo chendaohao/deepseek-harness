@@ -58,6 +58,12 @@
     },
     {
       "path": "../../llm/token-meter"
+    },
+    {
+      "path": "../../compaction/compaction"
+    },
+    {
+      "path": "../../subagent/subagent"
     }
   ]
 }
