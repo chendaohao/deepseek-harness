@@ -74,3 +74,34 @@ it('withdraws authorization with Connection and leaves authenticated routes unav
   expect((await fetch(`${origin}/private`)).status).toBe(503)
   expect(handler).not.toHaveBeenCalled()
 })
+
+it('fences sibling routes for a plugin that injects only connection', async () => {
+  // Third-party plugins guard their own Web routes through
+  // `ctx.connection.requestRejection` while injecting only `connection`.
+  // Resolving a service-named instance field on that path looks
+  // `connection.authentication` up against the CALLING fiber, which throws and
+  // reaches the route layer as 400 — every such route failed while the fence
+  // itself was healthy.
+  const { ctx } = await mounted()
+  const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+  ctx.connection.authentication.register({ authenticate: () => peer })
+  const seen: (number | undefined)[] = []
+  await ctx.plugin({
+    inject: ['connection'],
+    apply(scope: Context) {
+      const trust = (host: string) => ({
+        headers: { host },
+        method: 'POST',
+        socket: { destroyed: false },
+        url: '/sibling/api',
+        transport: 'http' as const,
+      })
+      seen.push(scope.connection.requestRejection(trust('127.0.0.1:3080')))
+      seen.push(scope.connection.requestRejection(trust('untrusted.example')))
+      seen.push(scope.connection.admit(trust('127.0.0.1:3080')).hasOwnProperty('peer') ? 0 : 1)
+    },
+  }).await()
+  // An admitting fence returns undefined; an untrusted authority is refused 403
+  // before any credential is consulted; `admit` reaches the registry too.
+  expect(seen).toEqual([undefined, 403, 0])
+})

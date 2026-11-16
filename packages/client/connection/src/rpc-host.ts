@@ -66,7 +66,16 @@ declare module '@deepseek-ai/cordis' {
 export class HostConnectionService extends Service implements HostConnectionHandle {
   /** Connection-owned Peer for trusted in-process callers, not network authentication. */
   readonly browserPeer: PeerScope
-  readonly authentication: ConnectionAuthentication
+  /**
+   * Credential verifier sub-service, typed for consumers and resolved by Cordis
+   * under `connection.authentication`. It carries no instance field on purpose:
+   * a field with this name shadows the association, and Cordis resolves
+   * `connection.<prop>` against the CALLING fiber, so a plugin that injects only
+   * `connection` would throw inside {@link admit} instead of reaching the store.
+   */
+  declare readonly authentication: ConnectionAuthentication
+  /** The same registry under a name no service occupies, for this class's own reads. */
+  private readonly authenticationRegistry: ConnectionAuthentication
   private readonly owner: Context
   private disposed = false
   private readonly interceptors = new Map<string, ConnectionRpcInterceptor>()
@@ -85,7 +94,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
   ) {
     super(ctx, 'connection')
     this.owner = ctx
-    this.authentication = ctx['connection.authentication']
+    this.authenticationRegistry = ctx['connection.authentication']
     this.browserPeer = new Peer(ctx, { principal: { kind: 'owner' } })
     ctx.effect(() => async () => {
       this.disposed = true
@@ -96,7 +105,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
       const facts = { ...request, url: request.url.href }
       if (!this.isTrustedRequest(facts)) return { kind: 'deny', status: 403 }
       if (policy === 'anonymous') return { kind: 'allow' }
-      const admission = this.authentication.authenticate(facts)
+      const admission = this.authenticationRegistry.authenticate(facts)
       return 'rejection' in admission
         ? { kind: 'deny', status: admission.rejection }
         : { kind: 'allow', peer: admission.peer }
@@ -143,7 +152,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
   admit(request: ConnectionTrustRequest): PeerAdmission {
     if (!this.isTrustedRequest(request)) return { rejection: 403 }
     if (this.disposed) return { rejection: 401 }
-    return this.authentication.authenticate(request)
+    return this.authenticationRegistry.authenticate(request)
   }
 
   /** Create one in-process Peer owned by the Context that read this service. */
