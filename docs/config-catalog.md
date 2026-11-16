@@ -3260,7 +3260,7 @@ export type Config = LocalConfig
 
 ## `@deepseek-ai/dsh-remote-access`
 
-- `inject`: `remoteTunnel` · `webServer` · `shellEnv` · `connection`
+- `inject`: `remoteTunnel` · `webServer` · `shellEnv`
 - `source`: [`packages/remote/remote-access/src/index.ts:73`](../packages/remote/remote-access/src/index.ts)
 
 ```ts config-catalog

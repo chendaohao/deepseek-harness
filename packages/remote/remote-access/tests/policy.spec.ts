@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { COOKIE_MAX_AGE_SECONDS, COOKIE_NAME, mintCookie } from '../src/secret.ts'
 import { DeviceRegistry } from '../src/devices.ts'
 import { cookieValue, createAccessPolicy, deviceName, type AccessPolicy } from '../src/policy.ts'
@@ -181,6 +181,8 @@ describe('handlePairing', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]!.status).toBe(302)
     expect(calls[0]!.headers?.location).toBe('/')
+    expect(calls[0]!.headers?.['cache-control']).toBe('no-store')
+    expect(calls[0]!.headers?.['referrer-policy']).toBe('no-referrer')
     const setCookie = calls[0]!.headers?.['set-cookie'] ?? ''
     expect(setCookie).toContain(COOKIE_NAME + '=')
     expect(setCookie).toContain('HttpOnly')
@@ -190,6 +192,20 @@ describe('handlePairing', () => {
     expect(setCookie).toContain('Max-Age=' + String(COOKIE_MAX_AGE_SECONDS))
     expect(devices.snapshot()).toHaveLength(1)
     expect(devices.snapshot()[0]?.name).toBe('mobile')
+  })
+
+  it('destroys the response if the delayed pairing write fails at the socket', async () => {
+    const devices = registry()
+    const policy = createAccessPolicy(secret, devices, {
+      now: () => NOW,
+      persistPairing: async () => true,
+    })
+    const { res } = response()
+    const destroy = vi.fn()
+    res.destroy = destroy
+    vi.spyOn(res, 'writeHead').mockImplementation(() => { throw new Error('socket closed') })
+    expect(policy.handlePairing(request({}), res, '/pair/' + devices.issueToken(NOW))).toBe(true)
+    await vi.waitFor(() => { expect(destroy).toHaveBeenCalledOnce() })
   })
 
   it('redirects a just-paired device to the fence-login URL when provided', () => {
@@ -292,7 +308,10 @@ describe('handlePairing', () => {
   it('keeps the bucket map bounded under an unbounded stream of distinct keys', () => {
     const devices = registry()
     const policy = createAccessPolicy(secret, devices, {
-      now: () => NOW, pairMaxAttempts: 1,
+      now: () => NOW,
+      pairMaxAttempts: 1,
+      // Isolate the per-key LRU from the separate address-wide budget.
+      clientAddress: req => req.headers['user-agent'],
     })
     // Every distinct User-Agent is a new bucket; the map must not grow without
     // limit, and the oldest buckets are the ones dropped.
@@ -367,6 +386,27 @@ describe('handlePairing', () => {
     const { res: thirdRes, calls: thirdCalls } = response()
     expect(policy.handlePairing(phone, thirdRes, '/pair/AAAA')).toBe(true)
     expect(thirdCalls[0]!.status).toBe(429)
+  })
+
+  it('caps User-Agent rotation with an address-wide budget but still accepts a valid token', () => {
+    const devices = registry()
+    const policy = createAccessPolicy(secret, devices, {
+      now: () => NOW,
+      pairMaxAttempts: 1,
+      globalPairMaxAttempts: 2,
+    })
+    const attempt = (agent: string): { res: ServerResponse; calls: RecordedResponse[] } => {
+      const result = response()
+      expect(policy.handlePairing(request({ headers: { 'user-agent': agent } }), result.res, '/pair/AAAA')).toBe(true)
+      return result
+    }
+    expect(attempt('agent-one').calls[0]!.status).toBe(401)
+    expect(attempt('agent-two').calls[0]!.status).toBe(401)
+    expect(attempt('agent-three').calls[0]!.status).toBe(429)
+
+    const { res, calls } = response()
+    expect(policy.handlePairing(request({ headers: { 'user-agent': 'agent-four' } }), res, '/pair/' + devices.issueToken(NOW))).toBe(true)
+    expect(calls[0]!.status).toBe(302)
   })
 
   it('falls back to the shared unknown bucket when the key resolver declines', () => {

@@ -5,7 +5,7 @@
 // separate plain-HTTP control listener counts upgrades and can tear every live
 // WebSocket pair, letting tests simulate a tunnel-side drop and observe the
 // browser's automatic reconnect.
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { connect } from 'node:net'
@@ -72,7 +72,7 @@ server.on('upgrade', (req, socket, head) => {
 // Control listener: POST /kill tears every live WebSocket pair (tunnel-side
 // drop simulation), GET /stats reports the cumulative upgrade count.
 const controlPort = Number(process.env.REMOTE_FIXTURE_CONTROL_PORT ?? 39991)
-createHttpServer((req, res) => {
+const controlServer = createHttpServer((req, res) => {
   if (req.method === 'POST' && req.url === '/kill') {
     for (const { socket, upstream } of [...pairs]) {
       socket.destroy()
@@ -89,7 +89,25 @@ createHttpServer((req, res) => {
   }
   res.writeHead(404)
   res.end('not found')
-}).listen(controlPort, '127.0.0.1')
-
+})
+controlServer.listen(controlPort, '127.0.0.1')
 server.listen(listenPort, '127.0.0.1')
+
+// Port 0 keeps concurrent specs independent. The parent learns the actual
+// endpoints only after both listeners bound, rather than reserving ports with a
+// close-and-reuse race.
+const portsFile = process.env.REMOTE_FIXTURE_PORTS_FILE
+let pendingListeners = 2
+const ready = () => {
+  pendingListeners--
+  if (pendingListeners > 0 || portsFile === undefined) return
+  const address = server.address()
+  const controlAddress = controlServer.address()
+  if (address === null || typeof address !== 'object' || controlAddress === null || typeof controlAddress !== 'object') {
+    throw new Error('fake-cloudflared-forwarder: listeners did not expose TCP addresses')
+  }
+  writeFileSync(portsFile, JSON.stringify({ port: address.port, controlPort: controlAddress.port }), { mode: 0o600 })
+}
+server.once('listening', ready)
+controlServer.once('listening', ready)
 

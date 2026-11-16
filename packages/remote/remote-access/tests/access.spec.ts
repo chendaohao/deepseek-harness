@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import { Context } from '@deepseek-ai/cordis'
 import qrcode from 'qrcode-terminal'
 import RemoteAccess, { internals } from '../src/index.ts'
+import { DeviceRegistry } from '../src/devices.ts'
 import { COOKIE_NAME, mintCookie } from '../src/secret.ts'
 
 vi.mock('qrcode-terminal', () => ({
@@ -285,6 +286,19 @@ describe('enabled', () => {
     await expect(rawRequest(proxyPort, '/', { host: '127.0.0.1' })).rejects.toThrow()
   })
 
+  it('closes the proxy and drains the roster when session teardown fails', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    const drain = vi.spyOn(DeviceRegistry.prototype, 'drain')
+    tunnel.sessionList[0]!.close.mockRejectedValueOnce(new Error('child did not exit'))
+
+    // Cordis reports effect failures through its own disposal channel rather
+    // than rejecting fiber.dispose(); the independent cleanups must still run.
+    await context!.fiber.dispose()
+    expect(drain).toHaveBeenCalledOnce()
+    await expect(rawRequest(proxyPort, '/', { host: '127.0.0.1' })).rejects.toThrow()
+  })
+
   it('keeps boot alive when the tunnel cannot start', async () => {
     tunnel.open.mockRejectedValue(new Error('no binary'))
     await boot()
@@ -362,6 +376,16 @@ describe('control plane surface', () => {
     expect(pair.status()).toBe(403)
   })
 
+  it('loads without the optional Connection row and keeps the control plane closed', async () => {
+    unprovideConnection()
+    await boot()
+    expect(tunnel.open).toHaveBeenCalledOnce()
+    const state = await controlRequest('GET', '/remote/state')
+    expect(state.status()).toBe(403)
+    expect(state.body()).toContain('requires the Connection service')
+    expect((await controlRequest('POST', '/remote/pair/issue')).status()).toBe(403)
+  })
+
   it('rejects a request the browser fence refuses', async () => {
     await boot()
     connectionAdmission = { rejection: 401 }
@@ -407,6 +431,20 @@ describe('control plane surface', () => {
     expect(paired.status).toBe(302)
   })
 
+  it('does not issue a pairing cookie when the new device cannot be persisted', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    vi.spyOn(context!.logger, 'error').mockImplementation(() => {})
+    vi.spyOn(DeviceRegistry.prototype, 'persist').mockRejectedValue(new Error('disk full'))
+
+    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
+    expect(paired.status).toBe(500)
+    expect(paired.headers['set-cookie']).toBeUndefined()
+    expect(paired.headers['cache-control']).toBe('no-store')
+    const state = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { devices: unknown[] }
+    expect(state.devices).toEqual([])
+  })
+
   it('serves the whole control state with the pairing window', async () => {
     await boot()
     const state = await controlRequest('GET', '/remote/state')
@@ -436,8 +474,10 @@ describe('control plane surface', () => {
     const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
     const cookie = String(paired.headers['set-cookie']).split(';')[0]!
     expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(200)
-    // A QR captured before the stop must not pair a device after it.
-    const capturedToken = pairToken()
+    // A fresh, never-consumed QR captured before the stop must not pair after
+    // it; using the already-spent initial token would be an empty negative.
+    const issued = await controlRequest('POST', '/remote/pair/issue')
+    const capturedToken = (JSON.parse(issued.body()) as { url: string }).url.split('/pair/')[1]!
 
     const stopRes = await controlRequest('POST', '/remote/stop')
     expect(stopRes.status()).toBe(200)
@@ -452,6 +492,50 @@ describe('control plane surface', () => {
     // Pair issuance is unavailable while stopped.
     expect((await controlRequest('POST', '/remote/pair/issue')).status()).toBe(503)
     void route
+  })
+
+  it('closes the tunnel even when the stop roster write fails and succeeds on retry', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
+    vi.spyOn(context!.logger, 'error').mockImplementation(() => {})
+    const persist = vi.spyOn(DeviceRegistry.prototype, 'persist').mockRejectedValue(new Error('disk full'))
+
+    const failed = await controlRequest('POST', '/remote/stop')
+    expect(failed.status()).toBe(500)
+    expect(tunnel.sessionList[0]!.close).toHaveBeenCalledOnce()
+    const stopped = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string; devices: unknown[] }
+    expect(stopped).toMatchObject({ phase: 'stopped', devices: [] })
+
+    persist.mockRestore()
+    expect((await controlRequest('POST', '/remote/stop')).status()).toBe(200)
+    const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as unknown[]
+    expect(persisted).toEqual([])
+  })
+
+  it('retries a failed tunnel close before starting another session', async () => {
+    await boot()
+    vi.spyOn(context!.logger, 'error').mockImplementation(() => {})
+    tunnel.sessionList[0]!.close.mockRejectedValueOnce(new Error('child did not exit'))
+
+    expect((await controlRequest('POST', '/remote/stop')).status()).toBe(500)
+    const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as unknown[]
+    expect(persisted).toEqual([])
+    expect(JSON.parse((await controlRequest('GET', '/remote/state')).body())).toMatchObject({ phase: 'stopped' })
+
+    expect((await controlRequest('POST', '/remote/start')).status()).toBe(200)
+    expect(tunnel.sessionList[0]!.close).toHaveBeenCalledTimes(2)
+    await expect.poll(() => tunnel.openPorts.length, { timeout: 2_000 }).toBe(2)
+  })
+
+  it('shares one in-flight stop across repeated requests', async () => {
+    await boot()
+    const first = controlRequest('POST', '/remote/stop')
+    const second = controlRequest('POST', '/remote/stop')
+    expect(tunnel.sessionList[0]!.close).toHaveBeenCalledOnce()
+    expect((await first).status()).toBe(200)
+    expect((await second).status()).toBe(200)
+    expect(tunnel.sessionList[0]!.close).toHaveBeenCalledOnce()
   })
 
   it('starts remote control again only on an explicit start request', async () => {
@@ -601,6 +685,54 @@ describe('control plane surface', () => {
     // restart cannot restore the device.
     const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { deviceId: string }[]
     expect(persisted.map(record => record.deviceId)).not.toContain(deviceId)
+  })
+
+  it('reports a failed revocation write, keeps denying the device, and persists on retry', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
+    const cookie = String(paired.headers['set-cookie']).split(';')[0]!
+    const deviceId = cookie.split('=')[1]!.split('.')[1]!
+    await expect.poll(async () => {
+      try {
+        const roster = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { deviceId: string }[]
+        return roster.some(record => record.deviceId === deviceId)
+      } catch {
+        return false
+      }
+    }, { timeout: 2_000 }).toBe(true)
+    vi.spyOn(context!.logger, 'error').mockImplementation(() => {})
+    const persist = vi.spyOn(DeviceRegistry.prototype, 'persist').mockRejectedValue(new Error('disk full'))
+
+    const failed = await controlRequest('POST', '/remote/devices/' + deviceId + '/revoke')
+    expect(failed.status()).toBe(500)
+    expect(failed.body()).toContain('not persisted')
+    expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(401)
+    const oldRoster = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { deviceId: string }[]
+    expect(oldRoster.map(record => record.deviceId)).toContain(deviceId)
+
+    persist.mockRestore()
+    const retried = await controlRequest('POST', '/remote/devices/' + deviceId + '/revoke')
+    expect(retried.status()).toBe(200)
+    const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { deviceId: string }[]
+    expect(persisted.map(record => record.deviceId)).not.toContain(deviceId)
+  })
+
+  it('reports a failed rename write and persists the in-memory rename on retry', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
+    const cookie = String(paired.headers['set-cookie']).split(';')[0]!
+    const deviceId = cookie.split('=')[1]!.split('.')[1]!
+    const path = '/remote/devices/' + deviceId + '/rename?name=' + encodeURIComponent('我的iPhone')
+    vi.spyOn(context!.logger, 'error').mockImplementation(() => {})
+    const persist = vi.spyOn(DeviceRegistry.prototype, 'persist').mockRejectedValue(new Error('disk full'))
+
+    expect((await controlRequest('POST', path)).status()).toBe(500)
+    persist.mockRestore()
+    expect((await controlRequest('POST', path)).status()).toBe(200)
+    const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { deviceId: string; name: string }[]
+    expect(persisted).toMatchObject([{ deviceId, name: '我的iPhone' }])
   })
 
   it('renames a device through the desktop-only control plane', async () => {

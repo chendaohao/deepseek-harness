@@ -140,7 +140,7 @@ export const internals = {
 }
 
 /** The public-URL line cloudflared prints on stdout or stderr. */
-const TRYCLOUDFLARE_URL = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i
+const TRYCLOUDFLARE_URL = /https:\/\/[a-z0-9-]+\.trycloudflare\.com(?::\d{1,5})?/i
 
 /** Named-mode readiness marker cloudflared logs once the connection is registered. */
 const REGISTERED_TUNNEL_CONNECTION = /registered tunnel connection/i

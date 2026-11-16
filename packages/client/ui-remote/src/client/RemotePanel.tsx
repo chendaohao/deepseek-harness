@@ -79,31 +79,42 @@ export function RemotePanel({ remote, t }: RemotePanelProps) {
   const [draftName, setDraftName] = useState('')
   const [now, setNow] = useState(() => Date.now())
   const aliveRef = useRef(true)
+  // Every live phase or newer read invalidates older responses. Without this
+  // sequence, a slow pre-reopen snapshot can paint its already-spent QR after
+  // the new generation's state has landed.
+  const readVersionRef = useRef(0)
+  // Roster events have their own sequence: a late state snapshot may still
+  // supply phase/QR facts, but must not overwrite a newer device list.
+  const devicesVersionRef = useRef(0)
 
   /** Adopt one status frame's phase facts. */
   const adoptStatus = useCallback((status: RemoteStatusEvent): void => {
+    readVersionRef.current++
     setPhase(status.phase)
     setLastError(status.lastError)
     setAttempt(status.attempt)
     setNextRetryAt(status.nextRetryAt)
-    if (status.phase !== 'open') setPairUrl(null)
+    setPairUrl(null)
+    setPairExpiresAt(null)
+    setPairBusy(false)
   }, [])
 
   /** Mint a fresh one-time pairing URL; the host invalidates the previous token. */
   const refreshPair = useCallback(async (): Promise<void> => {
+    const version = ++readVersionRef.current
     setPairBusy(true)
     try {
       const res = await fetch('/remote/pair/issue', { method: 'POST' })
       if (!res.ok) throw new Error(`remote/pair/issue: HTTP ${String(res.status)}`)
       const data = await res.json() as RemotePairResponse
-      if (!aliveRef.current) return
+      if (!aliveRef.current || readVersionRef.current !== version) return
       setPairUrl(data.url)
       setPairExpiresAt(data.expiresAt)
       setError(null)
     } catch {
-      if (aliveRef.current) setError(t('pair.unavailable'))
+      if (aliveRef.current && readVersionRef.current === version) setError(t('pair.unavailable'))
     } finally {
-      if (aliveRef.current) setPairBusy(false)
+      if (aliveRef.current && readVersionRef.current === version) setPairBusy(false)
     }
   }, [t])
 
@@ -117,12 +128,14 @@ export function RemotePanel({ remote, t }: RemotePanelProps) {
    * an explicit mint.
    */
   const adoptPairUrl = useCallback(async (): Promise<void> => {
+    const version = ++readVersionRef.current
+    const devicesVersion = devicesVersionRef.current
     try {
       const res = await fetch('/remote/state')
       if (!res.ok) throw new Error(`remote/state: HTTP ${String(res.status)}`)
       const data = await res.json() as RemoteStateResponse
-      if (!aliveRef.current) return
-      setDevices(data.devices)
+      if (!aliveRef.current || readVersionRef.current !== version) return
+      if (devicesVersionRef.current === devicesVersion) setDevices(data.devices)
       if (data.pairUrl !== null) {
         setPairUrl(data.pairUrl)
         setPairExpiresAt(data.pairExpiresAt)
@@ -130,30 +143,36 @@ export function RemotePanel({ remote, t }: RemotePanelProps) {
       }
       if (data.phase === 'open') await refreshPair()
     } catch {
-      if (aliveRef.current) setError(t('load.error'))
+      if (aliveRef.current && readVersionRef.current === version) setError(t('load.error'))
     }
   }, [refreshPair, t])
 
   useEffect(() => {
     aliveRef.current = true
+    const version = ++readVersionRef.current
+    const devicesVersion = devicesVersionRef.current
     void fetch('/remote/state').then(async (res) => {
       if (!res.ok) throw new Error(`remote/state: HTTP ${String(res.status)}`)
       const data = await res.json() as RemoteStateResponse
-      if (!aliveRef.current) return
+      if (!aliveRef.current || readVersionRef.current !== version) return
       setPhase(data.phase)
       setLastError(data.lastError)
       setAttempt(data.attempt)
       setNextRetryAt(data.nextRetryAt)
-      setDevices(data.devices)
+      if (devicesVersionRef.current === devicesVersion) setDevices(data.devices)
       if (data.pairUrl !== null) {
         setPairUrl(data.pairUrl)
         setPairExpiresAt(data.pairExpiresAt)
       } else if (data.phase === 'open') {
         void refreshPair()
       }
-    }).catch(() => { if (aliveRef.current) setError(t('load.error')) })
+    }).catch(() => {
+      if (aliveRef.current && readVersionRef.current === version) setError(t('load.error'))
+    })
     const offDevices = remote.$on('remote/devices/change', (next) => {
-      if (aliveRef.current) setDevices(next)
+      if (!aliveRef.current) return
+      devicesVersionRef.current++
+      setDevices(next)
     })
     const offStatus = remote.$on('remote/status', (status) => {
       if (!aliveRef.current) return
@@ -195,9 +214,11 @@ export function RemotePanel({ remote, t }: RemotePanelProps) {
       const res = await fetch('/remote/stop', { method: 'POST' })
       if (!res.ok) throw new Error(`remote/stop: HTTP ${String(res.status)}`)
       if (!aliveRef.current) return
+      readVersionRef.current++
       setPhase('stopped')
       setPairUrl(null)
       setPairExpiresAt(null)
+      devicesVersionRef.current++
       setDevices([])
       setError(null)
     } catch {

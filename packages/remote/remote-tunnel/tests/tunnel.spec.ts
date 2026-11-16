@@ -122,6 +122,20 @@ describe('spawn and URL discovery', () => {
     await session.close()
   })
 
+  it('preserves an explicit port in the reported quick-tunnel URL', async () => {
+    const binary = await script('print-url-port.sh', [
+      '#!/bin/sh',
+      "echo 'https://fake-slug.trycloudflare.com:39990'",
+      'sleep 60',
+      '',
+    ].join('\n'))
+    internals.urlTimeoutMs = 2_000
+    const service = await withService({ enabled: true, download: 'deny', binaryPath: binary })
+    const session = await service.open(12_345)
+    expect(session.url).toBe('https://fake-slug.trycloudflare.com:39990')
+    await session.close()
+  })
+
   it('parses the URL out of an stderr banner line (real cloudflared logs to stderr)', async () => {
     const binary = await script('stderr-url.sh', [
       '#!/bin/sh',

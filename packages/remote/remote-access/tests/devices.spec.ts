@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +12,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   if (root !== undefined) await rm(root, { recursive: true, force: true })
   root = undefined
 })
@@ -172,5 +173,52 @@ describe('persistence', () => {
     registry.revokeAll()
     expect(changes).toEqual([true, true])
     expect(persist).not.toHaveBeenCalled() // persistence is the owner's wiring, not the registry's
+  })
+
+  it('continues the serialized queue after a failed write and drains the latest snapshot', async () => {
+    // A directory at the first private temp path makes only write #1 fail.
+    await mkdir(devicesPath() + '.1.tmp', { recursive: true })
+    const registry = new DeviceRegistry(devicesPath())
+    registry.register('first', NOW)
+    await expect(registry.persist()).rejects.toThrow()
+    await rm(devicesPath() + '.1.tmp', { recursive: true })
+
+    registry.rename(registry.snapshot()[0]!.deviceId, 'latest')
+    const pending = registry.persist()
+    await registry.drain()
+    await pending
+    const persisted = JSON.parse(await readFile(devicesPath(), 'utf8')) as { name: string }[]
+    expect(persisted).toMatchObject([{ name: 'latest' }])
+  })
+
+  it('persists liveness so a device used on day 29 survives a restart', async () => {
+    const registry = new DeviceRegistry(devicesPath())
+    registry.onLivenessPersist = () => { void registry.persist() }
+    const deviceId = registry.register('mobile', NOW)
+    await registry.persist()
+    const usedAt = NOW + 29 * 86_400_000
+    registry.touch(deviceId, usedAt)
+    await registry.drain()
+
+    const restartedAt = NOW + 30 * 86_400_000
+    const reloaded = new DeviceRegistry(devicesPath())
+    await reloaded.load()
+    expect(reloaded.pruneExpired(restartedAt)).toBe(0)
+    expect(reloaded.isLive(deviceId)).toBe(true)
+    expect(reloaded.snapshot()[0]?.lastSeen).toBe(usedAt)
+  })
+
+  it('prunes only bindings whose complete inactivity window has elapsed', async () => {
+    const registry = new DeviceRegistry(devicesPath())
+    const expired = registry.register('expired', NOW)
+    const live = registry.register('live', NOW)
+    registry.touch(live, NOW + 29 * 86_400_000)
+    await registry.persist()
+
+    const reloaded = new DeviceRegistry(devicesPath())
+    await reloaded.load()
+    expect(reloaded.pruneExpired(NOW + 30 * 86_400_000)).toBe(1)
+    expect(reloaded.isLive(expired)).toBe(false)
+    expect(reloaded.isLive(live)).toBe(true)
   })
 })

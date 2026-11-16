@@ -15,6 +15,8 @@ const PAIR_MAX_ATTEMPTS = 10
 const PAIR_WINDOW_MS = 600_000
 /** Most rate-limit buckets retained before the least recently touched one is dropped. */
 const PAIR_BUCKET_MAX = 4_096
+/** Address-wide budget multiplier that prevents User-Agent rotation from renewing attempts indefinitely. */
+const PAIR_GLOBAL_ATTEMPT_FACTOR = 10
 /** Accepted pairing-token spelling: URL-safe token, bounded length. */
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 
@@ -42,6 +44,19 @@ const PAIR_RATE_LIMITED_PAGE = [
   '<main style="max-width:30em;padding:2em">',
   '<h1 style="font-size:1.4em">尝试次数过多</h1>',
   '<p>配对尝试过于频繁，请稍后再试。</p>',
+  '</main></body></html>',
+].join('')
+
+/** Page answering a pairing whose device could not be persisted before cookie issuance. */
+const PAIR_PERSISTENCE_FAILED_PAGE = [
+  '<!doctype html><html lang="zh"><head><meta charset="utf-8">',
+  '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  '<title>配对未完成 · DeepSeek Harness</title></head>',
+  '<body style="font-family:system-ui,sans-serif;display:flex;min-height:100vh;margin:0;',
+  'align-items:center;justify-content:center;background:#f5f5f4;color:#1c1917">',
+  '<main style="max-width:30em;padding:2em">',
+  '<h1 style="font-size:1.4em">配对未完成</h1>',
+  '<p>设备信息未能保存。请在电脑端刷新二维码后重试。</p>',
   '</main></body></html>',
 ].join('')
 
@@ -96,6 +111,8 @@ interface AttemptWindow {
  */
 export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, options: {
   pairMaxAttempts?: number
+  /** Total failed attempts per client address before User-Agent rotation stops helping; defaults to 10 per-bucket budgets. */
+  globalPairMaxAttempts?: number
   pairWindowMs?: number
   /**
    * Whether pairing may admit a device at all. The owner closes this when the
@@ -110,6 +127,12 @@ export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, opti
    * falls back to `/`.
    */
   indexLoginUrl?: () => string | undefined
+  /**
+   * Persist a newly registered device before its cookie is issued. A false or
+   * rejected result cancels the pairing response and removes the unissued
+   * device from memory; omitted keeps the registry memory-only.
+   */
+  persistPairing?: () => Promise<boolean>
   now?: () => number
   clientAddress?: (req: IncomingMessage) => string | undefined
   /**
@@ -126,6 +149,7 @@ export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, opti
   pairAttemptKey?: (req: IncomingMessage) => string | undefined
 } = {}): AccessPolicy {
   const maxAttempts = options.pairMaxAttempts ?? PAIR_MAX_ATTEMPTS
+  const globalMaxAttempts = options.globalPairMaxAttempts ?? maxAttempts * PAIR_GLOBAL_ATTEMPT_FACTOR
   const windowMs = options.pairWindowMs ?? PAIR_WINDOW_MS
   const now = options.now ?? Date.now
   const clientAddress = options.clientAddress ?? (req => req.socket.remoteAddress)
@@ -135,6 +159,10 @@ export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, opti
   // Insertion order doubles as recency: a touched bucket is re-inserted at the
   // tail, so the head is the least recently used entry when the bound trips.
   const windows = new Map<string, AttemptWindow>()
+  // The UA-specific buckets preserve fairness between devices. This second,
+  // address-wide table caps the total so rotating a self-reported UA cannot
+  // manufacture a fresh budget on every request.
+  const addressWindows = new Map<string, AttemptWindow>()
 
   const authorize = (req: IncomingMessage): AuthorizeResult => {
     const presented = cookieValue(req.headers.cookie)
@@ -156,6 +184,7 @@ export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, opti
     }
     const token = pathname.slice('/pair/'.length)
     const key = pairAttemptKey(req) ?? 'unknown'
+    const address = clientAddress(req) ?? 'unknown'
     const current = now()
     // A stopped control plane keeps its pairing page reachable but admits
     // nothing: the user stopped remote control, so no outstanding QR applies.
@@ -165,26 +194,47 @@ export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, opti
     // Verification runs before the limit so the legitimate owner's token always
     // succeeds; the window counts failed attempts only.
     if (!tokenAccepted) {
-      const waitSeconds = rateLimitedFor(key, current)
-      if (waitSeconds !== undefined) {
+      const waitSeconds = Math.max(
+        rateLimitedFor(windows, key, current, maxAttempts) ?? 0,
+        rateLimitedFor(addressWindows, address, current, globalMaxAttempts) ?? 0,
+      )
+      if (waitSeconds > 0) {
         writePage(res, 429, PAIR_RATE_LIMITED_PAGE, { 'retry-after': String(waitSeconds) })
         return true
       }
-      recordFailure(key, current)
+      recordFailure(windows, key, current)
+      recordFailure(addressWindows, address, current)
       writePage(res, 401, PAIR_REQUIRED_PAGE)
       return true
     }
     windows.delete(key)
+    addressWindows.delete(address)
     const deviceId = devices.register(deviceName(req.headers['user-agent']), now())
-    const value = mintCookie(secret, deviceId)
-    res.writeHead(302, {
-      // The Location carries the process launch token: no cache, no referrer.
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      location: options.indexLoginUrl?.() ?? '/',
-      'set-cookie': COOKIE_NAME + '=' + value + '; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=' + String(COOKIE_MAX_AGE_SECONDS),
-    })
-    res.end()
+    const complete = (): void => {
+      const value = mintCookie(secret, deviceId)
+      res.writeHead(302, {
+        // The Location carries the process launch token: no cache, no referrer.
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+        location: options.indexLoginUrl?.() ?? '/',
+        'set-cookie': COOKIE_NAME + '=' + value + '; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=' + String(COOKIE_MAX_AGE_SECONDS),
+      })
+      res.end()
+    }
+    const fail = (): void => {
+      // No cookie left this process, so removing the new record cannot restore
+      // authority to anyone. A later QR starts with a clean roster and token.
+      devices.revoke(deviceId)
+      writePage(res, 500, PAIR_PERSISTENCE_FAILED_PAGE, { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' })
+    }
+    const persist = options.persistPairing
+    if (persist === undefined) complete()
+    else {
+      void persist().then((persisted) => { if (persisted) complete(); else fail() }, fail).catch((error: unknown) => {
+        // A late response-socket failure has no second response channel left.
+        res.destroy(error instanceof Error ? error : new Error(String(error)))
+      })
+    }
     return true
   }
 
@@ -193,28 +243,28 @@ export function createAccessPolicy(secret: Buffer, devices: DeviceRegistry, opti
    * is still inside its budget. `Retry-After` is defined in seconds, so the
    * remaining window is what the header carries.
    */
-  const rateLimitedFor = (address: string, current: number): number | undefined => {
-    const window = windows.get(address)
+  const rateLimitedFor = (table: Map<string, AttemptWindow>, key: string, current: number, limit: number): number | undefined => {
+    const window = table.get(key)
     if (window === undefined) return undefined
     const elapsed = current - window.startedAt
     if (elapsed >= windowMs) {
-      windows.delete(address)
+      table.delete(key)
       return undefined
     }
-    if (window.failures < maxAttempts) return undefined
+    if (window.failures < limit) return undefined
     return Math.max(1, Math.ceil((windowMs - elapsed) / 1_000))
   }
 
-  const recordFailure = (address: string, current: number): void => {
-    const window = windows.get(address)
+  const recordFailure = (table: Map<string, AttemptWindow>, key: string, current: number): void => {
+    const window = table.get(key)
     if (window === undefined || current - window.startedAt >= windowMs) {
       // Re-inserting an existing key moves it to the recent tail of the map.
-      windows.delete(address)
-      if (windows.size >= PAIR_BUCKET_MAX) {
-        const oldest = windows.keys().next()
-        if (!oldest.done) windows.delete(oldest.value)
+      table.delete(key)
+      if (table.size >= PAIR_BUCKET_MAX) {
+        const oldest = table.keys().next()
+        if (!oldest.done) table.delete(oldest.value)
       }
-      windows.set(address, { startedAt: current, failures: 1 })
+      table.set(key, { startedAt: current, failures: 1 })
       return
     }
     window.failures++

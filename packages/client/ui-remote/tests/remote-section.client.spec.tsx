@@ -129,8 +129,9 @@ function controlledFetch(ready: Record<string, () => Response> = {}) {
   globalThis.fetch = fetchMock as typeof fetch
   return {
     count: (input: string) => fetchMock.mock.calls.filter(call => call[0] === input).length,
-    async settle(input: string, outcome: Response | Error): Promise<void> {
-      const release = pending.get(input)?.shift()
+    async settle(input: string, outcome: Response | Error, index = 0): Promise<void> {
+      const queue = pending.get(input)
+      const release = queue?.splice(index, 1)[0]
       if (release === undefined) throw new Error(`no pending ${input}`)
       await act(async () => { release(outcome) })
     },
@@ -300,7 +301,7 @@ describe('RemotePanel phases', () => {
   })
 
   it('stops painting the QR and the copy seat once the pairing link expires', async () => {
-    const { remote } = makeRemote()
+    const { remote, emit } = makeRemote()
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const now = Date.now()
     globalThis.fetch = vi.fn(async (input: string) => {
@@ -319,6 +320,12 @@ describe('RemotePanel phases', () => {
     expect(screen.queryByTitle('Pairing QR code')).toBeNull()
     expect(screen.getByText('Link expired; refresh the QR code')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Copy link' }).matches(':disabled')).toBe(true)
+
+    // Leaving open clears the expiry as well as the URL: a stopped panel must
+    // not keep offering an expired-link message whose refresh seat is disabled.
+    emit('remote/status', { phase: 'stopped', tunnelUrl: null, attempt: 0, nextRetryAt: null, lastError: null })
+    expect(screen.queryByText('Link expired; refresh the QR code')).toBeNull()
+    expect(screen.getByText('Tunnel is closed; no pairing QR code is available')).toBeTruthy()
   })
 })
 
@@ -424,7 +431,7 @@ describe('RemotePanel device roster', () => {
     })
   })
 
-  it('reports a failed revoke as still having access', async () => {
+  it('reports a failed or non-durable revoke without claiming the device state', async () => {
     const { remote } = makeRemote()
     stubFetch(state({ devices: [device('d1', 'Phone A')] }), {
       '/remote/devices/d1/revoke': async () => failed(500),
@@ -434,8 +441,9 @@ describe('RemotePanel device roster', () => {
     await screen.findByText('Phone A')
     fireEvent.click(screen.getByRole('button', { name: 'Revoke' }))
     fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }))
-    expect((await screen.findByRole('alert')).textContent).toBe('Revoke failed; the device still has access')
-    // The row stays: a failed revoke must not look like a removal.
+    expect((await screen.findByRole('alert')).textContent).toBe('Revoke failed or was not persisted; check the device and retry')
+    // A refused request alone synthesizes no roster removal; the message does
+    // not falsely claim whether access remains or the decision reached disk.
     expect(screen.getByText('Phone A')).toBeTruthy()
   })
 
@@ -592,6 +600,36 @@ describe('RemotePanel lifecycle edges', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
+  it('keeps the new generation when an older state response lands last', async () => {
+    const { remote, emit } = makeRemote()
+    const writeText = vi.fn(async () => {})
+    Object.assign(navigator, { clipboard: { writeText } })
+    const oldPair = 'https://old.trycloudflare.com/pair/old-token'
+    const newPair = 'https://new.trycloudflare.com/pair/new-token'
+    const control = controlledFetch()
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await waitFor(() => { expect(control.count('/remote/state')).toBe(1) })
+
+    // The reopen starts a second read before the pre-reopen response settles.
+    emit('remote/status', { phase: 'open', tunnelUrl: 'https://new.trycloudflare.com', attempt: 0, nextRetryAt: null, lastError: null })
+    await waitFor(() => { expect(control.count('/remote/state')).toBe(2) })
+    await control.settle('/remote/state', {
+      ok: true, status: 200,
+      json: async () => state({ phase: 'open', tunnelUrl: 'https://new.trycloudflare.com', pairUrl: newPair, pairExpiresAt: Date.now() + 60_000 }),
+    } as Response, 1)
+    expect(await screen.findByTitle('Pairing QR code')).toBeTruthy()
+
+    // The older response arrives last but cannot replace the new phase or QR.
+    await control.settle('/remote/state', {
+      ok: true, status: 200,
+      json: async () => state({ phase: 'open', tunnelUrl: 'https://old.trycloudflare.com', pairUrl: oldPair, pairExpiresAt: Date.now() + 60_000 }),
+    } as Response)
+    expect(screen.getByText('Tunnel open')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
+    await waitFor(() => { expect(writeText).toHaveBeenCalledWith(newPair) })
+    expect(writeText).not.toHaveBeenCalledWith(oldPair)
+  })
+
   it('drops a refused pairing call that lands after unmount', async () => {
     const { remote } = makeRemote()
     const control = controlledFetch({
@@ -603,6 +641,40 @@ describe('RemotePanel lifecycle edges', () => {
     view.unmount()
     await control.settle('/remote/pair/issue', failed(503))
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('keeps a newer device event when an older state roster lands last', async () => {
+    const { remote, emit } = makeRemote()
+    const control = controlledFetch()
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await waitFor(() => { expect(control.count('/remote/state')).toBe(1) })
+
+    emit('remote/devices/change', [device('new-device', 'New Phone')])
+    expect(screen.getByText('New Phone')).toBeTruthy()
+    await control.settle('/remote/state', {
+      ok: true, status: 200,
+      json: async () => state({ devices: [device('old-device', 'Old Phone')] }),
+    } as Response)
+    expect(screen.getByText('New Phone')).toBeTruthy()
+    expect(screen.queryByText('Old Phone')).toBeNull()
+  })
+
+  it('drops a pairing response issued before the tunnel stopped', async () => {
+    const { remote, emit } = makeRemote()
+    const control = controlledFetch({
+      '/remote/state': () => ({ ok: true, status: 200, json: async () => state(OPEN) } as Response),
+    })
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Tunnel open')
+    await waitFor(() => { expect(control.count('/remote/pair/issue')).toBe(1) })
+
+    emit('remote/status', { phase: 'stopped', tunnelUrl: null, attempt: 0, nextRetryAt: null, lastError: null })
+    await control.settle('/remote/pair/issue', {
+      ok: true, status: 200,
+      json: async () => ({ url: PAIR_URL, expiresAt: Date.now() + 60_000 }),
+    } as Response)
+    expect(screen.queryByTitle('Pairing QR code')).toBeNull()
+    expect(screen.getByText('Tunnel is closed; no pairing QR code is available')).toBeTruthy()
   })
 
   it('drops refused revoke, stop, start, retry, and rename calls that land after unmount', async () => {

@@ -112,7 +112,7 @@ interface IndexConnectionFence {
  * `dsh-api-remote-access`, the Gateway's method-level access policies.
  */
 export class RemoteAccess extends Service {
-  static inject = ['remoteTunnel', 'webServer', 'shellEnv', 'connection']
+  static inject = ['remoteTunnel', 'webServer', 'shellEnv']
   static Config = Config
 
   private secret: Buffer | undefined
@@ -132,6 +132,14 @@ export class RemoteAccess extends Service {
   private openedAt = 0
   /** Bumped per tunnel open so a late close of an older session cannot clear the newer one. */
   private generation = 0
+  /** Revocations applied in memory whose roster write has not landed; a repeated request retries the write. */
+  private readonly pendingRevocations = new Set<string>()
+  /** One shared stop attempt, including its roster write and tunnel close. */
+  private stopTask: Promise<{ persisted: boolean; closed: boolean }> | undefined
+  /** Session whose close failed or remains unconfirmed; start must settle it before opening another. */
+  private pendingClose: RemoteTunnelSession | undefined
+  /** Whether the last stop needs another attempt before remote control may start. */
+  private stopRecovery = false
 
   /**
    * @param ctx - owning Cordis context with the tunnel, webserver, and shell-env services.
@@ -147,10 +155,20 @@ export class RemoteAccess extends Service {
         this.devices.onChange = undefined
         this.devices.onLivenessPersist = undefined
       }
-      await this.session?.close()
-      await this.proxy?.close()
-      // A roster change whose request already answered must not be lost.
-      await this.devices?.drain()
+      // Each cleanup owns an independent outcome: a failed child close must not
+      // skip proxy teardown or the final roster drain.
+      const results = await Promise.allSettled([
+        this.session?.close(),
+        this.pendingClose?.close(),
+        this.stopTask,
+        this.proxy?.close(),
+        this.devices?.drain(),
+      ])
+      const errors: unknown[] = []
+      for (const result of results) {
+        if (result.status === 'rejected') errors.push(result.reason)
+      }
+      if (errors.length > 0) throw new AggregateError(errors, 'remote-access: disposal failed')
     }, 'remotePairing.dispose')
   }
 
@@ -194,6 +212,9 @@ export class RemoteAccess extends Service {
           ? undefined
           : connection.authenticatedUrl(session.url)
       },
+      // The pairing cookie becomes durable before the 302 hands it to the
+      // browser; a failed write must not look like a successful pairing.
+      persistPairing: () => this.persistDevices(),
     })
     // The webserver binds either the loopback address or the all-interfaces
     // wildcard; only the wildcard needs mapping to a connectable destination.
@@ -484,12 +505,23 @@ export class RemoteAccess extends Service {
     writeJson(res, 200, { url: pairUrl, expiresAt })
   }
 
+  /** Share one in-flight stop so repeated requests cannot report different outcomes. */
+  private runStop(): Promise<{ persisted: boolean; closed: boolean }> {
+    if (this.stopTask !== undefined) return this.stopTask
+    const task = this.performStop()
+    this.stopTask = task
+    void task.finally(() => {
+      if (this.stopTask === task) this.stopTask = undefined
+    })
+    return task
+  }
+
   /**
    * Stop remote control: revoke every device, invalidate the outstanding
    * pairing token, close the tunnel, and cancel any pending retry. Reaching the
    * public hostname again requires an explicit start.
    */
-  private async stopAll(res: ServerResponse): Promise<void> {
+  private async performStop(): Promise<{ persisted: boolean; closed: boolean }> {
     this.cancelRetry()
     this.phase = 'stopped'
     this.lastError = null
@@ -499,15 +531,31 @@ export class RemoteAccess extends Service {
     this.pairExpiresAt = null
     this.devices?.clearTokens()
     this.devices?.revokeAll()
-    const session = this.session
+    const session = this.session ?? this.pendingClose
     this.session = undefined
+    this.pendingClose = session
     this.openedAt = 0
     this.generation++
-    // The response waits for the roster write: a caller that reads success and
-    // then pulls the power must not get the revoked devices back.
-    await this.persistDevices()
-    await session?.close()
+    // Persistence and child teardown have independent failure outcomes: a disk
+    // failure must not leave the tunnel running, and a close failure must not
+    // skip the roster write. Success is reported only when both completed.
+    const [persisted, closed] = await Promise.all([
+      this.persistDevices(),
+      this.closeSession(session),
+    ])
+    if (closed) this.pendingClose = undefined
+    if (persisted) this.pendingRevocations.clear()
+    this.stopRecovery = !persisted || !closed
     this.emitStatus()
+    return { persisted, closed }
+  }
+
+  private async stopAll(res: ServerResponse): Promise<void> {
+    const { persisted, closed } = await this.runStop()
+    if (!persisted || !closed) {
+      refuse(res, 500, 'remote stop did not complete; check status and retry')
+      return
+    }
     writeJson(res, 200, {})
   }
 
@@ -516,6 +564,15 @@ export class RemoteAccess extends Service {
     if (this.phase !== 'stopped' && this.phase !== 'failed') {
       writeJson(res, 200, {})
       return
+    }
+    if (this.stopTask !== undefined || this.stopRecovery) {
+      // Start is also the recovery seat for a failed stop: never open a new
+      // public hostname until the previous roster and child are both settled.
+      const { persisted, closed } = await this.runStop()
+      if (!persisted || !closed) {
+        refuse(res, 500, 'previous stop did not complete; retry start')
+        return
+      }
     }
     this.failures = 0
     this.lastError = null
@@ -545,13 +602,22 @@ export class RemoteAccess extends Service {
   }
 
   private async revokeDevice(deviceId: string, res: ServerResponse): Promise<void> {
+    const retrying = this.pendingRevocations.has(deviceId)
     /* v8 ignore next -- unreachable: the route exists only after Service.init built the registry. */
     const removed = this.devices?.revoke(deviceId) ?? false
-    if (!removed) {
+    if (!removed && !retrying) {
       refuse(res, 404, 'not found')
       return
     }
-    await this.persistDevices()
+    // Keep the in-memory denial after a failed write. Retrying the same request
+    // persists that denial instead of returning a misleading 404 while the old
+    // roster still sits on disk.
+    this.pendingRevocations.add(deviceId)
+    if (!await this.persistDevices()) {
+      refuse(res, 500, 'device revocation is active in memory but was not persisted; retry')
+      return
+    }
+    this.pendingRevocations.delete(deviceId)
     writeJson(res, 200, {})
   }
 
@@ -566,7 +632,10 @@ export class RemoteAccess extends Service {
       refuse(res, 404, 'not found')
       return
     }
-    await this.persistDevices()
+    if (!await this.persistDevices()) {
+      refuse(res, 500, 'device rename is active in memory but was not persisted; retry')
+      return
+    }
     writeJson(res, 200, {})
   }
 
@@ -597,12 +666,34 @@ export class RemoteAccess extends Service {
     }
   }
 
-  private async persistDevices(): Promise<void> {
+  /**
+   * Persist the current roster without hiding a failed durable commit.
+   * @returns whether the roster reached disk; background callers may only log,
+   * while request handlers must turn false into a non-success response.
+   */
+  private async persistDevices(): Promise<boolean> {
     try {
       await this.devices?.persist()
+      return true
     } catch (error) {
       /* v8 ignore next -- unreachable: fs rejections are always Error instances. */
       this.ctx.logger.error('remote-access: could not persist the device registry: %s', error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }
+
+  /**
+   * Close one tunnel session while preserving the stop operation's other outcome.
+   * @param session - session to close, if one was open.
+   * @returns whether no live child remains awaiting a failed close.
+   */
+  private async closeSession(session: RemoteTunnelSession | undefined): Promise<boolean> {
+    try {
+      await session?.close()
+      return true
+    } catch (error) {
+      this.ctx.logger.error('remote-access: could not close the remote tunnel: %s', error instanceof Error ? error.message : String(error))
+      return false
     }
   }
 }

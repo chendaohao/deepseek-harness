@@ -5,7 +5,7 @@
     enabled: true
     download: 'deny'
     binaryPath: !!js process.env.DSH_REMOTE_FIXTURE_BIN
-- id: remote-access
+- id: remote-pairing
   config:
     enabled: true
     resetSecret: false
