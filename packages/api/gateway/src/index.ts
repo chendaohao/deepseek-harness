@@ -151,6 +151,8 @@ const DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS = 2_000
 const DEFAULT_STREAM_INBOX_BYTES = 262_144
 /** Downlink silence a page tolerates before redialing: several heartbeat ticks. */
 const DEFAULT_MUX_LIVENESS_TIMEOUT_MS = 45_000
+/** Downlink window that decides whether a requested health probe succeeds. */
+const DEFAULT_MUX_PROBE_TIMEOUT_MS = 5_000
 const EMPTY_ASYNC_ITERABLE: AsyncIterable<never> = {
   [Symbol.asyncIterator]: () => ({ next: () => Promise.resolve({ value: undefined, done: true }) }),
 }
@@ -172,6 +174,12 @@ export interface Config {
    * when this Host does not inject a value. @default 45000
    */
   readonly muxLivenessTimeoutMs?: number
+  /**
+   * Downlink window, in milliseconds, for a requested mux health probe. Any
+   * frame proves the OPEN socket healthy; timeout recycles it. 0 disables probes.
+   * @default 5000
+   */
+  readonly muxProbeTimeoutMs?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
   readonly websocketCompression?: 'none' | 'deflate'
 }
@@ -180,6 +188,7 @@ interface ResolvedConfig extends Config {
   readonly websocketHeartbeatIntervalMs: number
   readonly streamInboxBytes: number
   readonly muxLivenessTimeoutMs: number
+  readonly muxProbeTimeoutMs: number
   readonly websocketCompression: 'none' | 'deflate'
 }
 
@@ -232,6 +241,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
     streamInboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_INBOX_BYTES),
     muxLivenessTimeoutMs: z.number().step(1).min(0).max(MAX_TIMER_DELAY_MS)
       .default(DEFAULT_MUX_LIVENESS_TIMEOUT_MS),
+    muxProbeTimeoutMs: z.number().step(1).min(0).max(MAX_TIMER_DELAY_MS)
+      .default(DEFAULT_MUX_PROBE_TIMEOUT_MS),
     websocketCompression: z.union([z.const('none'), z.const('deflate')]).default('deflate'),
   })
 
@@ -268,14 +279,16 @@ export class TypertGatewayService extends Service implements TypertGateway {
       )
     })
     ctx.inject(['connection', 'webServer'], (webCtx) => {
-      // The page owns the socket deadline, so the deployment knob has to reach it:
-      // one value drives both the Host's liveness frame cadence and the page's
-      // silence budget instead of two ends drifting apart.
+      // The page owns both socket deadlines, so the deployment knobs reach it
+      // together with the Host cadence that supplies probe and liveness frames.
       webCtx.on('webserver/index-inject', (table) => {
         table.push({
           kind: 'global',
           name: '__DSH_MUX_LIVENESS__',
-          value: { timeoutMs: resolved.muxLivenessTimeoutMs },
+          value: {
+            timeoutMs: resolved.muxLivenessTimeoutMs,
+            probeTimeoutMs: resolved.muxProbeTimeoutMs,
+          },
         })
       })
       const listen = (): void => {

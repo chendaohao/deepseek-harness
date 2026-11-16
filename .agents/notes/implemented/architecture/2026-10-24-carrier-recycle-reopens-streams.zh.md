@@ -30,7 +30,7 @@ Status: implemented
 
 **`Session` 吸收仍然会落到它身上的可重试失败。** `failEventStream` 和终态失败的 `doOpen` 按同一节奏安排一次自动重开，并在 `dispose()` 与 `resync()` 时取消。只吸收本客户端层自己拥有的码——`gateway/internal`、`gateway/cancelled` 与 `session/stream-overflow` 命名的是传输或 journal 条件，其修复方式就是一次新的 opening。Host 点名的判决（`session/not-found` 及其同类）不重试，因为重开只会重复它。
 
-**触发侧移除了两处冗余中断。** Network Information 的 `change` 处理器防抖 1.5 秒：射频转换会报告一串事件，只有其中最后一个描述了页面实际会使用的载体。只有 `type` 或 `effectiveType` 变化会进入这段防抖；仅 RTT/downlink 变化会被忽略，而两个字段都未暴露的浏览器保留原有重连兜底。`RemoteStreamMuxClient.reconnect()` 消费一个由自身回收设置的一次性标记，因此一次有意回收所引发的替换请求被视为已满足；更晚的请求照常替换。该标记把仍在拨号中的替代也算作已满足，而不只是已经打开的——为什么"只认已打开"的判断在手机上从未成立，见[重连不再重建页面已经显示的内容](2026-10-26-reconnect-stops-rebuilding-published-state.zh.md)。
+**触发侧移除了冗余中断。** 只有 Network Information 中两个已知且不同的 `type` 值之间的真实变化才进入 1.5 秒载体切换去抖。`effectiveType` 只是质量估计，只请求有界 mux 探测；仅 RTT/downlink 变化不执行动作，缺少 `type` 也不会退化为硬切换兜底。首次 `visible` 与非 persisted `pageshow` 不动作。每轮真实后台到前台周期只探测一次：任意下行帧都会保留 socket 并恢复普通 liveness，探针超时或关闭才回收；浏览器报告离线时仍保留显式 reconnect 加 resume 的兜底。普通丢失与就绪失败都会推进恢复版本，旧切换定时器无法打断更新的恢复。自动重试共享健康的挂起拨号；显式重连与已过期握手才会替换它。`RemoteStreamMuxClient.reconnect()` 消费每次有意替换设置的一次性标记，包括尚在握手的拨号，因此有意回收所引发的替换请求被视为已满足；更晚的请求照常替换。该标记把仍在拨号中的替代也算作已满足，而不只是已经打开的——为什么“只认已打开”的判断在手机上从未成立，见[重连不再重建页面已经显示的内容](2026-10-26-reconnect-stops-rebuilding-published-state.zh.md)。只有 generation 就绪或用户明确重连才重置重试编号。`dialTimeoutMs` 独立限制物理打开时间，默认 5 秒，0 表示禁用；generation 就绪期限保持 15 秒。
 
 ## 考虑过的替代方案
 
@@ -54,4 +54,4 @@ Session 层的重开使浏览器的错误态变成瞬态。想观察 `openState 
 
 ## 测试
 
-`packages/api/gateway/tests/control-retry.client.spec.ts` 钉住节奏与边界两侧：generation 当前时的反复重开、有限的 opening 前预算、增长的延迟，以及丢失 generation 时不变的等待。`packages/api/session-controller/tests/session.client.spec.ts` 钉住 Session 的吸收行为，以及它拒绝重开 Host 点名的失败。`packages/client/connection/tests/browser-network.client.spec.ts` 钉住质量指标过滤、真实类型变化的突发防抖，以及字段缺失时的重连兜底。
+`packages/api/gateway/tests/control-retry.client.spec.ts` 钉住节奏与边界两侧：generation 当前时的反复重开、有限的 opening 前预算、增长的延迟，以及丢失 generation 时不变的等待。`packages/api/gateway/tests/gateway.client.spec.ts` 组合真实 Client 插件验证挂起拨号、重复前台事件、物理拨号期限、旧 socket 迟到事件，以及探测成功、超时与关闭。`packages/api/session-controller/tests/session.client.spec.ts` 钉住 Session 的吸收行为，以及它拒绝重开 Host 点名的失败。`packages/client/connection/tests/browser-network.client.spec.ts` 钉住质量估计只探测、真实类型变化的突发防抖、普通与显式恢复对旧切换定时器的取消，以及字段缺失时不硬重连。`packages/client/connection/tests/connection.client.spec.ts` 钉住立即尝试失败后重试编号继续递增，以及就绪耗时结果。

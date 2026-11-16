@@ -9,6 +9,8 @@ export interface ConnectionRecoveryConfig {
   backoffFactor?: number
   /** Maximum retry delay cap in ms; retries continue at this cap. Default: 10000. */
   backoffMaxMs?: number
+  /** Physical WebSocket opening deadline in ms. 0 disables. Default: 5000. */
+  dialTimeoutMs?: number
   /**
    * Delay before reporting a slow handshake, without cancelling it. Default: 3000.
    * Omitted when readiness, failure, cancellation, or the hard deadline occurs first.
@@ -26,6 +28,7 @@ export const ConnectionRecoveryConfigSchema: z<ConnectionRecoveryConfig> = z.obj
   backoffBaseMs: z.natural().min(1).max(MAX_TIMER_MS).default(500),
   backoffFactor: z.number().min(1).max(Number.MAX_VALUE).default(2),
   backoffMaxMs: z.natural().min(1).max(MAX_TIMER_MS).default(10_000),
+  dialTimeoutMs: z.natural().min(0).max(MAX_TIMER_MS).default(5_000),
   generationReadyWarnMs: z.natural().min(1).max(MAX_TIMER_MS).default(3_000),
   generationReadyTimeoutMs: z.natural().min(1).max(MAX_TIMER_MS).default(15_000),
 })

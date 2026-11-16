@@ -354,6 +354,47 @@ describe('ModelSelect reasoning effort', () => {
     })
   })
 
+  it.each([
+    { status: 'loading' as const, error: null },
+    { status: 'error' as const, error: 'catalog offline' },
+  ])('keeps the retained model and reasoning selectable during catalog $status', async ({ status, error }) => {
+    const directory = createSnapshotStore<ModelDirectoryState>(state({
+      status,
+      error,
+      groups: [{
+        id: 'deepseek-official',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-v4-flash', name: 'DeepSeek-V4-Flash', reasoning },
+          { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' },
+        ],
+      }],
+    }))
+    const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    render(<ModelSelect renderSlot={renderLabel}
+      locked={false}
+      available
+      directory={directory}
+      load={vi.fn()} resolveText={resolveText}
+      select={select}
+      t={t}
+    />)
+
+    const trigger = screen.getByRole('button', {
+      name: '选择模型，当前 DeepSeek-V4-Flash，推理等级 High',
+    })
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: /模型/ }))
+    const row = screen.getByRole<HTMLButtonElement>('menuitemradio', { name: 'DeepSeek-V4-Pro' })
+    expect(row.disabled).toBe(false)
+    expect(row.getAttribute('aria-checked')).toBe('false')
+    if (error !== null) expect(screen.getByText(`模型操作失败：${error}`)).toBeTruthy()
+    fireEvent.click(row)
+    await waitFor(() => {
+      expect(select).toHaveBeenCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+    })
+  })
+
   it.each([false, true])('announces rejected selections with ownership guidance only for held writers (%s)', async (sessionInUse) => {
     const groups = [{
       id: 'deepseek-official',

@@ -75,6 +75,11 @@ interface ProjectionInflight {
   readonly controller: AbortController
 }
 
+interface ListInflight {
+  readonly promise: Promise<void>
+  readonly controller: AbortController
+}
+
 type ProjectionLoad = Omit<SessionProjectionSnapshot, 'values'>
 
 type SessionListMutation =
@@ -109,7 +114,7 @@ export class SessionManager {
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
   private listPhase: SessionListPhase = 'pending'
   private listError: RemoteFailure | null = null
-  private listInflight: Promise<void> | null = null
+  private listInflight: ListInflight | null = null
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null
   private readonly addresses = new Map<SessionId, SubagentAddress>()
@@ -203,13 +208,15 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
-    this.listMutations = null
-    this.listInflight = null
+    const list = this.retireList()
     this.engagedSessions.clear()
     const reads = [...this.projectionInflight.values()]
     for (const { controller } of reads) controller.abort()
     this.projectionInflight.clear()
-    await Promise.all(reads.map(read => read.promise))
+    await Promise.all([
+      ...(list === null ? [] : [list.promise]),
+      ...reads.map(read => read.promise),
+    ])
     const sessions = [...this.sessions.values()]
     this.sessions.clear()
     this.addresses.clear()
@@ -393,17 +400,20 @@ export class SessionManager {
 
   /** Full refresh via session.list (single-flight within one Host generation). */
   refreshList(): Promise<void> {
-    if (this.listInflight !== null) return this.listInflight
+    if (this.listInflight !== null) return this.listInflight.promise
     this.listState = 'loading'
     this.listError = null
     const established = this.summaries
+    const controller = new AbortController()
     const mutations: SessionListMutation[] = []
+    const startedAt = performance.now()
+    let outcome: 'ok' | 'error' = 'error'
     this.listMutations = mutations
     this.notifier.markDirty()
-    this.listInflight = (async () => {
+    const operation = (async () => {
       try {
-        const result = await this.remote.session.list({})
-        if (this.listMutations !== mutations) return
+        const result = await this.remote.session.list({}, controller.signal)
+        if (controller.signal.aborted || this.listMutations !== mutations) return
         if (result.ok) {
           const baseline: SessionSummary[] = this.listPhase === 'pending'
             ? [...result.value.items]
@@ -438,16 +448,20 @@ export class SessionManager {
           for (const s of result.value.items) {
             if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
           }
+          outcome = 'ok'
         } else {
           this.listState = 'error'
           this.listError = result.error
         }
       } catch (error) {
+        if (controller.signal.aborted || this.listMutations !== mutations) return
         if (!isRemoteFailure(error)) throw error
-        if (this.listMutations !== mutations) return
         this.listState = 'error'
         this.listError = error
       } finally {
+        const finalOutcome = controller.signal.aborted || this.listMutations !== mutations ? 'cancelled' : outcome
+        const durationMs = Math.round(performance.now() - startedAt)
+        console.info(`[recovery-timing] phase=session-list outcome=${finalOutcome} durationMs=${String(durationMs)}`)
         if (this.listMutations === mutations) {
           this.listMutations = null
           this.listInflight = null
@@ -455,7 +469,17 @@ export class SessionManager {
         }
       }
     })()
-    return this.listInflight
+    this.listInflight = { promise: operation, controller }
+    return operation
+  }
+
+  /** Detach the current list generation before aborting it, making every completion stale. */
+  private retireList(): ListInflight | null {
+    const inflight = this.listInflight
+    this.listInflight = null
+    this.listMutations = null
+    inflight?.controller.abort()
+    return inflight
   }
 
   /**
@@ -735,11 +759,12 @@ export class SessionManager {
    * while their values stay published until this generation answers for the
    * same key — a Session row must not blank and restore across one reconnect.
    * Opened Session follow streams resume independently through API Gateway.
+   * The previous list request is aborted before its replacement starts;
+   * published rows remain visible while the replacement loads.
    */
   handleConnected(): void {
     for (const store of this.projectionStores.values()) store.beginGeneration()
-    this.listMutations = null
-    this.listInflight = null
+    this.retireList()
     void this.refreshList()
     const parents = new Set(this.projectionLoads.keys())
     for (const id of this.sessions.keys()) {

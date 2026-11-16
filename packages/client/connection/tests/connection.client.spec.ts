@@ -1,6 +1,6 @@
 /** Connection generation readiness, loss, retry, and sink isolation. */
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ConnectionGenerationSource, ConnectionState } from '../src/client/connection.ts'
 import { ConnectionController } from '../src/client/connection.ts'
 import { FakeGenerationSource } from './fake-generation.client.ts'
@@ -20,6 +20,38 @@ describe('connection lifecycle', () => {
     } finally {
       controller.stop()
     }
+  })
+
+  it('reports generation readiness success, failure, and cancellation timings', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    onTestFinished(() => { info.mockRestore() })
+    const connected = vi.fn()
+    const success = new ConnectionController(new FakeGenerationSource().source, { onConnected: connected }, FAST)
+    success.start()
+    await vi.waitFor(() => { expect(connected).toHaveBeenCalledOnce() })
+    success.stop()
+
+    const failure = new ConnectionController(() => Promise.reject(new Error('offline')), {}, FAST)
+    failure.start()
+    await vi.waitFor(() => {
+      expect(info.mock.calls.some(([row]) => String(row).includes('phase=ready outcome=error'))).toBe(true)
+    })
+    failure.stop()
+
+    const started = vi.fn()
+    const pending = new ConnectionController((signal) => {
+      started()
+      return new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+    }, {}, FAST)
+    pending.start()
+    await vi.waitFor(() => { expect(started).toHaveBeenCalledOnce() })
+    pending.stop()
+    await vi.waitFor(() => {
+      expect(info.mock.calls.some(([row]) => String(row).includes('phase=ready outcome=cancelled'))).toBe(true)
+    })
+    expect(info.mock.calls.some(([row]) => String(row).includes('phase=ready outcome=ok'))).toBe(true)
   })
 
   it('reconnects with a fresh generation when its source fails, and stop() ends the loop', async () => {
@@ -409,6 +441,38 @@ describe('connection lifecycle', () => {
         '[connection] connection lost, retry #1',
         '[connection] connection lost, retry #2',
         '[connection] connection lost, retry #1',
+      ])
+    } finally {
+      controller.stop()
+      randomSpy.mockRestore()
+      warnSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps automatic retry numbering after a failed immediate attempt', async () => {
+    vi.useFakeTimers()
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    let calls = 0
+    const source: ConnectionGenerationSource = (signal, ready) => {
+      calls++
+      if (calls > 1) return Promise.reject(new Error('dial failed'))
+      ready({ home: '/home/remote' })
+      return new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+    }
+    const controller = new ConnectionController(source, {}, { ...FAST, backoffBaseMs: 1 })
+    controller.start()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      controller.reconnect()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(calls).toBe(3)
+      expect(warnSpy.mock.calls.map(([message]) => String(message))).toEqual([
+        '[connection] connection lost, retry #1',
+        '[connection] connection lost, retry #2',
       ])
     } finally {
       controller.stop()

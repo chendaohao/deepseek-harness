@@ -474,6 +474,21 @@ describe('Web session model selection', () => {
     await ctx.fiber.dispose()
   })
 
+  it.each(['resolve', 'reject'] as const)('keeps cancellation ahead of provider outcomes when the catalog read settles by %s', async (settlement) => {
+    const { ctx } = await harness()
+    const slow = Promise.withResolvers<readonly LlmModelInfo[]>()
+    ctx.llm.registerAdapter(['slow'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> { return slow.promise }
+    }('Slow', []))
+    const controller = new AbortController()
+    const pending = buildModelCatalog(ctx, { provider: 'deepseek-official', model: 'deepseek-chat' }, controller.signal)
+    controller.abort(new Error('catalog read cancelled'))
+    if (settlement === 'resolve') slow.resolve([])
+    else slow.reject(new Error('provider failed after cancellation'))
+    await expect(pending).rejects.toThrow('catalog read cancelled')
+    await ctx.fiber.dispose()
+  })
+
   it('rejects unlisted models and records validated selections for the next step', async () => {
     const { ctx, agent, sessionId } = await harness()
     const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }), cwd: '/tmp' })

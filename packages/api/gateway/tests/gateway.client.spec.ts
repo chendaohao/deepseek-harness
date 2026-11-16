@@ -2,10 +2,11 @@ import { queryObjects } from 'node:v8'
 import { RemoteError, typertOwnedValue } from '@deepseek-ai/dsh-typert-protocol'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
-import { describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { describe, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest'
 import { z } from 'zod'
 import { RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { openConnectionWebSocket } from '@deepseek-ai/dsh-client-connection/src/client/socket.ts'
+import { resolveConnectionConfig } from '@deepseek-ai/dsh-client-connection/src/recovery-config.ts'
 import {
   apply as applyConnection,
   installConnection,
@@ -355,6 +356,7 @@ async function benchFiber(
   const reconnect = vi.fn<ConnectionHandle['reconnect']>()
   ctx.provide('connection', {
     interactions: 'answer',
+    recovery: resolveConnectionConfig(),
     openWebSocket: openConnectionWebSocket,
     isLoopback: true,
     generation: { getSnapshot: () => undefined, subscribe: () => () => {} },
@@ -464,6 +466,7 @@ async function loaderReadinessBench(
   const call = vi.fn<ConnectionHandle['rpc']['call']>()
   ctx.provide('connection', {
     interactions: 'answer',
+    recovery: resolveConnectionConfig(),
     openWebSocket: openConnectionWebSocket,
     isLoopback: true,
     generation: { getSnapshot: () => undefined, subscribe: () => () => {} },
@@ -607,6 +610,7 @@ describe('Client Remote transport readiness', () => {
     const live: { snapshot: ConnectionGeneration | undefined } = { snapshot: undefined }
     const handle: ConnectionHandle = {
       interactions: 'answer',
+      recovery: resolveConnectionConfig(),
       openWebSocket: openConnectionWebSocket,
       isLoopback: true,
       generation: { getSnapshot: () => live.snapshot, subscribe: () => () => {} },
@@ -648,7 +652,7 @@ describe('Client Remote transport readiness', () => {
       )
       try {
         expect(FakeWebSocket.sockets).toHaveLength(1)
-        start.mock.calls[0]![0].onReconnectRequested?.()
+        start.mock.calls[0]![0].onReconnectRequested?.(true)
         await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
       } finally {
         await client.dispose()
@@ -656,8 +660,74 @@ describe('Client Remote transport readiness', () => {
     })
   })
 
-  it('resets Connection immediately on a phone foreground return', async () => {
+  it('keeps one healthy pending dial across automatic retries but replaces it for a manual reconnect', async () => {
     await withFakeWebSocket('https://harness.example', async () => {
+      FakeWebSocket.autoOpen = false
+      const { client, start } = await benchFiber(
+        vi.fn<ConnectionHandle['rpc']['call']>(),
+        'web',
+      )
+      try {
+        const sinks = start.mock.calls[0]![0]
+        sinks.onReconnectRequested?.(false)
+        sinks.onReconnectRequested?.(false)
+        await Promise.resolve()
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        expect(FakeWebSocket.sockets[0]?.closedWith).toEqual([])
+
+        sinks.onReconnectRequested?.(true)
+        await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
+        expect(FakeWebSocket.sockets[0]?.closedWith).toHaveLength(1)
+      } finally {
+        await client.dispose()
+      }
+    })
+  })
+
+  it('probes a real phone foreground return without resetting a healthy Connection', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.useFakeTimers()
+      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 45_000, probeTimeoutMs: 100 })
+      const visibility = Object.assign(new EventTarget(), {
+        baseURI: 'https://harness.example',
+        visibilityState: 'visible',
+      })
+      vi.stubGlobal('window', new EventTarget())
+      vi.stubGlobal('document', visibility)
+      vi.stubGlobal('navigator', { userAgent: 'Android', onLine: true })
+      const { client, reconnect } = await benchFiber(
+        vi.fn<ConnectionHandle['rpc']['call']>(),
+        'web',
+      )
+      try {
+        await vi.advanceTimersByTimeAsync(0)
+        expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN)
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+        expect(reconnect).not.toHaveBeenCalled()
+
+        visibility.visibilityState = 'hidden'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        visibility.visibilityState = 'visible'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(99)
+        expect(reconnect).not.toHaveBeenCalled()
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        FakeWebSocket.sockets[0]!.receive({ type: 'liveness' })
+        await vi.advanceTimersByTimeAsync(1)
+        expect(FakeWebSocket.sockets[0]?.closedWith).toEqual([])
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+      } finally {
+        await client.dispose()
+        vi.unstubAllGlobals()
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('coalesces a pending dial and duplicate lifecycle signals through the real client plugins', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      FakeWebSocket.autoOpen = false
       const visibility = Object.assign(new EventTarget(), {
         baseURI: 'https://harness.example',
         visibilityState: 'visible',
@@ -665,17 +735,25 @@ describe('Client Remote transport readiness', () => {
       vi.stubGlobal('window', new EventTarget())
       vi.stubGlobal('document', visibility)
       vi.stubGlobal('navigator', { userAgent: 'Android' })
-      const { client, reconnect } = await benchFiber(
-        vi.fn<ConnectionHandle['rpc']['call']>(),
-        'web',
-      )
+      Object.assign(globalThis.location, { hostname: 'harness.example', search: '' })
+      const ctx = new Context()
       try {
-        await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN) })
+        await ctx.plugin(TypertRegistry)
+        await ctx.plugin({ inject: [], apply: applyConnection })
+        await ctx.plugin({ inject, apply })
+        expect(FakeWebSocket.sockets).toHaveLength(1)
         visibility.dispatchEvent(new Event('visibilitychange'))
-        expect(reconnect).toHaveBeenCalledTimes(1)
-        await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
+        window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+        visibility.visibilityState = 'hidden'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        visibility.visibilityState = 'visible'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+        await Promise.resolve()
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        expect(FakeWebSocket.sockets[0]?.closedWith).toEqual([])
       } finally {
-        await client.dispose()
+        await ctx.fiber.dispose()
         vi.unstubAllGlobals()
       }
     })
@@ -739,7 +817,7 @@ describe('Client Remote transport readiness', () => {
       'in-process',
     )
     try {
-      expect(() => { start.mock.calls[0]![0].onReconnectRequested?.() }).not.toThrow()
+      expect(() => { start.mock.calls[0]![0].onReconnectRequested?.(true) }).not.toThrow()
     } finally {
       await client.dispose()
     }
@@ -3307,11 +3385,53 @@ describe('Remote stream client carrier lifecycle', () => {
     })
   })
 
+  it('normalizes a non-Error socket factory failure', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      const client = new RemoteStreamMuxClient(() => { throw 'dial failed' })
+      client.start()
+      await expect(client.open('feed/follow', {}, new AbortController().signal)[Symbol.asyncIterator]().next())
+        .rejects.toThrow('WebSocket failed to open')
+      await client.close()
+    })
+  })
+
+  it('reports physical dial success and failure timings', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+      onTestFinished(() => { info.mockRestore() })
+      const client = new RemoteStreamMuxClient()
+      client.start()
+      await vi.waitFor(() => {
+        expect(info.mock.calls.some(([row]) => String(row).includes('phase=dial outcome=ok'))).toBe(true)
+      })
+      await client.close()
+
+      const failed = new RemoteStreamMuxClient(() => { throw new Error('dial failed') })
+      failed.start()
+      await vi.waitFor(() => {
+        expect(info.mock.calls.some(([row]) => String(row).includes('phase=dial outcome=error'))).toBe(true)
+      })
+      await failed.close()
+      info.mockRestore()
+    })
+  })
+
   it('requires the transport owner to start the physical carrier', async () => {
     const client = new RemoteStreamMuxClient()
     await expect(client.open('feed/follow', {}, new AbortController().signal)
       [Symbol.asyncIterator]().next()).rejects.toThrow('Remote stream client not started')
     await client.close()
+  })
+
+  it('does not resume a carrier that has not started', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      const client = new RemoteStreamMuxClient()
+      client.resume()
+      expect(FakeWebSocket.sockets).toHaveLength(0)
+      client.start()
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(1) })
+      await client.close()
+    })
   })
 
   it('connects without a logical stream, waits for owner-driven retries, and stops permanently', async () => {
@@ -3707,12 +3827,62 @@ describe('Remote stream client carrier lifecycle', () => {
     })
   })
 
+  it('restores the ordinary liveness deadline when a probe receives any frame', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.useFakeTimers()
+      try {
+        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 45_000, probeTimeoutMs: 100 })
+        client.start()
+        await vi.advanceTimersByTimeAsync(0)
+        const socket = FakeWebSocket.sockets[0]!
+        client.probe()
+        client.probe()
+        await vi.advanceTimersByTimeAsync(99)
+        socket.receive({ type: 'liveness' })
+        await vi.advanceTimersByTimeAsync(1)
+        expect(socket.closedWith).toEqual([])
+
+        await vi.advanceTimersByTimeAsync(44_998)
+        expect(socket.closedWith).toEqual([])
+        await vi.advanceTimersByTimeAsync(2)
+        expect(socket.closedWith.filter(close => close.code === 4001)).toHaveLength(1)
+        expect(FakeWebSocket.sockets).toHaveLength(2)
+        await client.close()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('treats socket closure during a probe as a failed check', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.useFakeTimers()
+      try {
+        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 45_000, probeTimeoutMs: 100 })
+        client.start()
+        await vi.advanceTimersByTimeAsync(0)
+        const socket = FakeWebSocket.sockets[0]!
+        client.probe()
+        socket.drop()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(FakeWebSocket.sockets).toHaveLength(2)
+        const replacement = FakeWebSocket.sockets[1]!
+        expect(replacement.readyState).toBe(FakeWebSocket.OPEN)
+        await vi.advanceTimersByTimeAsync(100)
+        expect(replacement.closedWith).toEqual([])
+        await client.close()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
   it('recycles a socket that hears nothing for the liveness deadline and redials', async () => {
     await withFakeWebSocket('https://harness.example', async () => {
       vi.useFakeTimers()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       try {
-        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 1_000 })
+        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 1_000, probeTimeoutMs: 5_000 })
         client.start()
         const stream = client.open('feed/follow', {}, new AbortController().signal)[Symbol.asyncIterator]()
         const pending = stream.next()
@@ -3746,7 +3916,7 @@ describe('Remote stream client carrier lifecycle', () => {
       vi.useFakeTimers()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       try {
-        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 1_000 })
+        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 1_000, probeTimeoutMs: 5_000 })
         client.start()
         await vi.advanceTimersByTimeAsync(0)
         const socket = FakeWebSocket.sockets[0]!
@@ -3773,6 +3943,7 @@ describe('Remote stream client carrier lifecycle', () => {
         const hidden = { value: true }
         const client = new RemoteStreamMuxClient(undefined, false, {
           timeoutMs: 1_000,
+          probeTimeoutMs: 5_000,
           isHidden: () => hidden.value,
         })
         client.start()
@@ -3801,6 +3972,7 @@ describe('Remote stream client carrier lifecycle', () => {
         const offline = { value: true }
         const client = new RemoteStreamMuxClient(undefined, false, {
           timeoutMs: 1_000,
+          probeTimeoutMs: 5_000,
           isOffline: () => offline.value,
         })
         client.start()
@@ -3830,19 +4002,21 @@ describe('Remote stream client carrier lifecycle', () => {
     const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
     const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
     try {
-      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 7_000 })
-      expect(resolveMuxLiveness().timeoutMs).toBe(7_000)
+      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 7_000, probeTimeoutMs: 1_200 })
+      expect(resolveMuxLiveness()).toMatchObject({ timeoutMs: 7_000, probeTimeoutMs: 1_200 })
+      vi.stubGlobal('navigator', undefined)
+      expect(resolveMuxLiveness().isOffline).toBeUndefined()
       // A deployment that disables the deadline disables it, rather than falling
       // back to the default the operator just turned off.
-      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 0 })
-      expect(resolveMuxLiveness().timeoutMs).toBe(0)
+      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 0, probeTimeoutMs: 0 })
+      expect(resolveMuxLiveness()).toMatchObject({ timeoutMs: 0, probeTimeoutMs: 0 })
       // A Host that injects nothing is a Host that sends no liveness frames, so
       // the deadline must stay disarmed: watching for frames that never come
       // would recycle a healthy idle socket.
-      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 'soon' })
-      expect(resolveMuxLiveness().timeoutMs).toBe(0)
+      vi.stubGlobal('__DSH_MUX_LIVENESS__', { timeoutMs: 'soon', probeTimeoutMs: 'soon' })
+      expect(resolveMuxLiveness()).toMatchObject({ timeoutMs: 0, probeTimeoutMs: 0 })
       vi.stubGlobal('__DSH_MUX_LIVENESS__', undefined)
-      expect(resolveMuxLiveness().timeoutMs).toBe(0)
+      expect(resolveMuxLiveness()).toMatchObject({ timeoutMs: 0, probeTimeoutMs: 0 })
       // The hidden-page seam reads the live document rather than a value captured
       // at construction, because a page reports its own visibility as it changes.
       const page = { visibilityState: 'hidden' }
@@ -3881,8 +4055,12 @@ describe('Remote stream client carrier lifecycle', () => {
         // leaves the loop waiting for events that never fire; resume cuts it.
         client.resume()
         expect(FakeWebSocket.sockets[0]!.closedWith).toHaveLength(1)
+        client.reconnect()
+        FakeWebSocket.sockets[0]!.fail()
+        FakeWebSocket.sockets[0]!.drop()
         await vi.advanceTimersByTimeAsync(1_000)
         expect(FakeWebSocket.sockets).toHaveLength(2)
+        expect(FakeWebSocket.sockets[1]?.closedWith).toEqual([])
         await client.close()
       } finally {
         warn.mockRestore()
@@ -3891,11 +4069,69 @@ describe('Remote stream client carrier lifecycle', () => {
     })
   })
 
-  it('foreground resync installs only on phone web and fires on visible and persisted pageshow', async () => {
+  it('fails a physical dial at its own deadline and leaves recovery to Connection', async () => {
     await withFakeWebSocket('https://harness.example', async () => {
-      const client = new RemoteStreamMuxClient()
+      FakeWebSocket.autoOpen = false
+      vi.useFakeTimers()
+      try {
+        const client = new RemoteStreamMuxClient(undefined, true, { timeoutMs: 0, probeTimeoutMs: 0 }, 1_000)
+        client.start()
+        const stream = client.open('feed/follow', {}, new AbortController().signal)[Symbol.asyncIterator]()
+        const pending = stream.next()
+        const failed = expect(pending).rejects.toThrow('did not open within 1000 ms')
+        await vi.advanceTimersByTimeAsync(999)
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(1)
+        await failed
+        await expect(client.open('feed/follow', {}, new AbortController().signal)[Symbol.asyncIterator]().next())
+          .rejects.toThrow('did not open within 1000 ms')
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        expect(FakeWebSocket.sockets[0]?.closedWith).toHaveLength(1)
+        expect(vi.getTimerCount()).toBe(0)
+        await client.close()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('clears the physical dial deadline when the socket opens', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.useFakeTimers()
+      try {
+        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 0, probeTimeoutMs: 0 }, 10)
+        client.start()
+        await vi.advanceTimersByTimeAsync(20)
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN)
+        expect(vi.getTimerCount()).toBe(0)
+        await client.close()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('accepts a browser numeric dial timer handle', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.stubGlobal('setTimeout', vi.fn(() => 1))
+      try {
+        const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 0, probeTimeoutMs: 0 }, 10)
+        client.start()
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        await client.close()
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
+  })
+
+  it('foreground resync ignores initial page events and probes a real background return', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.useFakeTimers()
+      const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 45_000, probeTimeoutMs: 100 })
       client.start()
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN) })
+      await vi.advanceTimersByTimeAsync(0)
       const visibility = new EventTarget()
       const page = new EventTarget()
       const visibilityState = { value: 'visible' }
@@ -3904,98 +4140,166 @@ describe('Remote stream client carrier lifecycle', () => {
         targets: { visibility, page },
         visibilityState: () => visibilityState.value,
       })
+      try {
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+        await vi.advanceTimersByTimeAsync(100)
+        expect(FakeWebSocket.sockets).toHaveLength(1)
 
-      // The visible transition recycles the socket immediately.
-      visibility.dispatchEvent(new Event('visibilitychange'))
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets[1]?.readyState).toBe(FakeWebSocket.OPEN) })
+        visibilityState.value = 'hidden'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        visibilityState.value = 'visible'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+        await vi.advanceTimersByTimeAsync(99)
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        FakeWebSocket.sockets[0]!.receive({ type: 'liveness' })
+        await vi.advanceTimersByTimeAsync(1)
+        expect(FakeWebSocket.sockets[0]!.closedWith).toEqual([])
+        expect(FakeWebSocket.sockets).toHaveLength(1)
 
-      // Hidden transitions and a non-persisted pageshow must not recycle.
-      visibilityState.value = 'hidden'
-      visibility.dispatchEvent(new Event('visibilitychange'))
-      expect(FakeWebSocket.sockets).toHaveLength(2)
-      page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
-      expect(FakeWebSocket.sockets).toHaveLength(2)
-
-      // A bfcache restore delivers pageshow with persisted=true.
-      page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(3) })
-
-      // Uninstall stops recycling, and desktop web never installs at all.
-      uninstall()
-      visibilityState.value = 'visible'
-      visibility.dispatchEvent(new Event('visibilitychange'))
-      expect(FakeWebSocket.sockets).toHaveLength(3)
-      const desktop = installForegroundResync(client, { isPhone: () => false, targets: { visibility, page } })
-      visibility.dispatchEvent(new Event('visibilitychange'))
-      expect(FakeWebSocket.sockets).toHaveLength(3)
-      desktop()
-      // A disposed carrier has already stopped; the foreground return must not
-      // resurrect it through a resume the client itself refuses.
-      await client.close()
-      const closedCount = FakeWebSocket.sockets.length
-      const afterClose = installForegroundResync(client, {
-        isPhone: () => true,
-        targets: { visibility, page },
-        visibilityState: () => 'visible',
-      })
-      visibility.dispatchEvent(new Event('visibilitychange'))
-      expect(FakeWebSocket.sockets).toHaveLength(closedCount)
-      afterClose()
+        uninstall()
+        visibilityState.value = 'hidden'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        visibilityState.value = 'visible'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        const desktop = installForegroundResync(client, { isPhone: () => false, targets: { visibility, page } })
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        expect(FakeWebSocket.sockets).toHaveLength(1)
+        desktop()
+        await client.close()
+        const closedCount = FakeWebSocket.sockets.length
+        const afterClose = installForegroundResync(client, {
+          isPhone: () => true,
+          targets: { visibility, page },
+          visibilityState: () => 'visible',
+        })
+        page.dispatchEvent(new Event('pagehide'))
+        page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+        expect(FakeWebSocket.sockets).toHaveLength(closedCount)
+        afterClose()
+      } finally {
+        uninstall()
+        await client.close()
+        vi.useRealTimers()
+      }
     })
   })
 
-  it('foreground resync reads the live document visibility and assumes visible with no document', async () => {
+  it('recycles exactly once when the foreground health probe times out', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      vi.useFakeTimers()
+      const client = new RemoteStreamMuxClient(undefined, false, { timeoutMs: 45_000, probeTimeoutMs: 100 })
+      client.start()
+      await vi.advanceTimersByTimeAsync(0)
+      const socket = FakeWebSocket.sockets[0]!
+      const visibility = new EventTarget()
+      const page = new EventTarget()
+      const visibilityState = { value: 'visible' }
+      const uninstall = installForegroundResync(client, {
+        isPhone: () => true,
+        targets: { visibility, page },
+        visibilityState: () => visibilityState.value,
+      })
+      try {
+        visibilityState.value = 'hidden'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        visibilityState.value = 'visible'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(99)
+        expect(socket.closedWith).toEqual([])
+        await vi.advanceTimersByTimeAsync(1)
+        expect(socket.closedWith.filter(close => close.code === 4001)).toHaveLength(1)
+        expect(FakeWebSocket.sockets).toHaveLength(2)
+
+        page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+        await vi.advanceTimersByTimeAsync(100)
+        expect(FakeWebSocket.sockets).toHaveLength(2)
+      } finally {
+        uninstall()
+        await client.close()
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('keeps the forced foreground fallback while the browser reports offline', async () => {
     await withFakeWebSocket('https://harness.example', async () => {
       const client = new RemoteStreamMuxClient()
+      const reconnect = vi.fn<() => void>()
       client.start()
       await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN) })
       const visibility = new EventTarget()
       const page = new EventTarget()
+      const visibilityState = { value: 'visible' }
+      const uninstall = installForegroundResync(client, {
+        reconnect,
+        isOffline: () => true,
+        isPhone: () => true,
+        targets: { visibility, page },
+        visibilityState: () => visibilityState.value,
+      })
+      try {
+        visibilityState.value = 'hidden'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        visibilityState.value = 'visible'
+        visibility.dispatchEvent(new Event('visibilitychange'))
+        expect(reconnect).toHaveBeenCalledTimes(1)
+        await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
+        expect(FakeWebSocket.sockets[0]?.closedWith).toContainEqual({ code: 4001, reason: 'foreground resync' })
+      } finally {
+        uninstall()
+        await client.close()
+      }
+    })
+  })
 
-      // No injected reader: the default one reads document.visibilityState, so a
-      // visible foreground return recycles exactly like the injected seam does.
+  it('foreground resync reads live visibility and binds the browser targets', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      const client = new RemoteStreamMuxClient()
+      client.start()
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN) })
+      const probe = vi.spyOn(client, 'probe').mockImplementation(() => {})
+      const visibility = new EventTarget()
+      const page = new EventTarget()
+
       const documentRef = { baseURI: 'https://harness.example', visibilityState: 'hidden' }
       Object.defineProperty(globalThis, 'document', { configurable: true, value: documentRef })
       const uninstall = installForegroundResync(client, { isPhone: () => true, targets: { visibility, page } })
       visibility.dispatchEvent(new Event('visibilitychange'))
-      expect(FakeWebSocket.sockets).toHaveLength(1)
+      expect(probe).not.toHaveBeenCalled()
       documentRef.visibilityState = 'visible'
       visibility.dispatchEvent(new Event('visibilitychange'))
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
+      expect(probe).toHaveBeenCalledTimes(1)
+      expect(FakeWebSocket.sockets).toHaveLength(1)
       uninstall()
 
-      // A runtime with no document has no visibility to read; with both targets
-      // supplied there is still a foreground event to bind, and the page return
-      // is treated as visible rather than silently skipped. The shell-supplied
-      // transport base replaces the document base the mux route resolves against.
       Object.defineProperty(globalThis, 'document', { configurable: true, value: undefined })
-      Object.defineProperty(globalThis, '__DSH_TRANSPORT__', {
-        configurable: true,
-        value: { streamBaseUrl: 'https://harness.example/' },
-      })
       const headless = installForegroundResync(client, { isPhone: () => true, targets: { visibility, page } })
+      page.dispatchEvent(new Event('pagehide'))
       visibility.dispatchEvent(new Event('visibilitychange'))
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(3) })
+      expect(probe).toHaveBeenCalledTimes(2)
       headless()
 
-      // With no injected targets the installer binds the live document and
-      // window, which is the path a real browser page takes.
       const liveVisibility = new EventTarget()
       const livePage = new EventTarget()
       Object.defineProperty(globalThis, 'document', { configurable: true, value: liveVisibility })
       Object.defineProperty(globalThis, 'window', { configurable: true, value: livePage })
       const liveUninstall = installForegroundResync(client, { isPhone: () => true })
+      livePage.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+      expect(probe).toHaveBeenCalledTimes(2)
+      livePage.dispatchEvent(new Event('pagehide'))
       livePage.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
-      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(4) })
+      expect(probe).toHaveBeenCalledTimes(3)
       liveUninstall()
 
-      // A document without a window offers no page target, so there is no
-      // foreground event to bind and the installer declines.
       Reflect.deleteProperty(globalThis, 'window')
       expect(installForegroundResync(client, { isPhone: () => true })).toBeTypeOf('function')
-      expect(FakeWebSocket.sockets).toHaveLength(4)
-      Reflect.deleteProperty(globalThis, '__DSH_TRANSPORT__')
+      expect(probe).toHaveBeenCalledTimes(3)
+      probe.mockRestore()
       await client.close()
     })
   })

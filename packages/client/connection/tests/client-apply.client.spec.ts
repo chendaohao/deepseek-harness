@@ -137,10 +137,11 @@ describe('connection client apply', () => {
   it('uses Host bootstrap timing when Gateway starts without overrides', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('__DSH_CONNECTION_RECOVERY__', {
-      backoffBaseMs: 10, backoffMaxMs: 10, generationReadyTimeoutMs: 20,
+      backoffBaseMs: 10, backoffMaxMs: 10, dialTimeoutMs: 7, generationReadyTimeoutMs: 20,
     })
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const handle = await mount()
+    expect(handle.recovery?.dialTimeoutMs).toBe(7)
     const signals: AbortSignal[] = []
     handle.registerGenerationSource(signal => new Promise<void>((resolve) => {
       signals.push(signal)
@@ -466,12 +467,12 @@ describe('connection client apply', () => {
     }
   })
 
-  it('reconnects when the browser reports an effective-connection change without an offline gap', async () => {
+  it('reconnects when the browser reports a carrier-type change without an offline gap', async () => {
     vi.useFakeTimers()
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const browser = new BrowserNetworkProbe()
-    const info = browser.installNetworkInformation()
+    const info = Object.assign(browser.installNetworkInformation(), { type: 'wifi' })
     vi.stubGlobal('window', browser)
     ;(globalThis as Win).location = { hostname: '192.0.2.20' }
     const handle = await mount()
@@ -480,10 +481,11 @@ describe('connection client apply', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(calls()).toBe(1)
 
-      // The phone moved between cellular and Wi-Fi: the browser never went
-      // offline, but every socket on the old leg is now dead. The interrupt
-      // waits out the burst a radio transition produces, so nothing has
-      // happened yet.
+      // The phone moved between Wi-Fi and cellular: the browser never went
+      // offline, but every socket on the old leg is now dead. Only a change
+      // between two known, different carrier types enters the switch debounce;
+      // the raw event alone carries no such fact.
+      info.type = 'cellular'
       info.dispatchEvent(new Event('change'))
       await vi.advanceTimersByTimeAsync(500)
       expect(handle.state.getSnapshot()).toBe('connected')
@@ -499,12 +501,12 @@ describe('connection client apply', () => {
     }
   })
 
-  it('interrupts once for a burst of effective-connection changes', async () => {
+  it('interrupts once for a burst of carrier-type changes', async () => {
     vi.useFakeTimers()
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const browser = new BrowserNetworkProbe()
-    const info = browser.installNetworkInformation()
+    const info = Object.assign(browser.installNetworkInformation(), { type: 'wifi' })
     vi.stubGlobal('window', browser)
     ;(globalThis as Win).location = { hostname: '192.0.2.20' }
     const handle = await mount()
@@ -513,12 +515,15 @@ describe('connection client apply', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(calls()).toBe(1)
 
-      // Android reports several transitions while it re-associates. Each one
-      // used to abort a generation that had already started recovering, so a
-      // single background trip could churn the carrier indefinitely.
+      // Android reports several carrier transitions while it re-associates.
+      // Each one used to abort a generation that had already started
+      // recovering, so a single background trip could churn the carrier
+      // indefinitely; the debounce keeps the burst to one reconnect. Repeated
+      // reports of the same type are not transitions and do not restart it.
       for (let index = 0; index < 12; index += 1) {
+        info.type = index % 2 === 0 ? 'cellular' : 'wifi'
         info.dispatchEvent(new Event('change'))
-        await vi.advanceTimersByTimeAsync(250)
+        await vi.advanceTimersByTimeAsync(100)
       }
       expect(calls()).toBe(1)
       await vi.advanceTimersByTimeAsync(5_000)

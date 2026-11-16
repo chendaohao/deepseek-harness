@@ -15,8 +15,10 @@ afterEach(async () => {
   contexts.clear()
 })
 
-function mount(networkInfo: EventTarget & { type?: string; effectiveType?: string; rtt?: number }): ConnectionHandle {
-  const documentTarget = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+function mount(
+  networkInfo: EventTarget & { type?: string; effectiveType?: string; rtt?: number; downlink?: number },
+  documentTarget = Object.assign(new EventTarget(), { visibilityState: 'visible' }),
+): ConnectionHandle {
   const windowTarget = Object.assign(new EventTarget(), {
     navigator: { onLine: true, connection: networkInfo },
     document: documentTarget,
@@ -46,13 +48,14 @@ function source(started: ReturnType<typeof vi.fn<() => void>>): ConnectionGenera
 
 async function start(connection: ConnectionHandle, started: ReturnType<typeof vi.fn<() => void>>) {
   const reconnected = vi.fn<() => void>()
+  const probed = vi.fn<() => void>()
   const loop = connection.start(
-    { onReconnectRequested: reconnected },
+    { onReconnectRequested: reconnected, onProbeRequested: probed },
     { backoffBaseMs: 1, backoffFactor: 1, backoffMaxMs: 1, generationReadyTimeoutMs: 100 },
   )
   await vi.advanceTimersByTimeAsync(0)
   expect(started).toHaveBeenCalledTimes(1)
-  return { loop, reconnected }
+  return { loop, reconnected, probed }
 }
 
 describe('browser network changes', () => {
@@ -62,24 +65,25 @@ describe('browser network changes', () => {
     const connection = mount(info)
     const started = vi.fn<() => void>()
     connection.registerGenerationSource(source(started))
-    const { loop, reconnected } = await start(connection, started)
+    const { loop, reconnected, probed } = await start(connection, started)
 
     info.rtt = 650
     info.dispatchEvent(new Event('change'))
     await vi.advanceTimersByTimeAsync(1_500)
 
     expect(reconnected).not.toHaveBeenCalled()
+    expect(probed).not.toHaveBeenCalled()
     expect(started).toHaveBeenCalledTimes(1)
     loop.stop()
   })
 
-  it('debounces a real effective-type change into one reconnect', async () => {
+  it('probes an effective-type quality change without hard reconnecting', async () => {
     vi.useFakeTimers()
     const info = Object.assign(new EventTarget(), { type: 'wifi', effectiveType: '4g', rtt: 50 })
     const connection = mount(info)
     const started = vi.fn<() => void>()
     connection.registerGenerationSource(source(started))
-    const { loop, reconnected } = await start(connection, started)
+    const { loop, reconnected, probed } = await start(connection, started)
 
     info.effectiveType = '3g'
     info.dispatchEvent(new Event('change'))
@@ -87,24 +91,134 @@ describe('browser network changes', () => {
     info.dispatchEvent(new Event('change'))
     await vi.advanceTimersByTimeAsync(1_500)
 
+    expect(probed).toHaveBeenCalledTimes(1)
+    expect(reconnected).not.toHaveBeenCalled()
+    expect(started).toHaveBeenCalledTimes(1)
+    loop.stop()
+  })
+
+  it('debounces a real carrier-type change into exactly one reconnect', async () => {
+    vi.useFakeTimers()
+    const info = Object.assign(new EventTarget(), { type: 'wifi', effectiveType: '4g', rtt: 50 })
+    const connection = mount(info)
+    const started = vi.fn<() => void>()
+    connection.registerGenerationSource(source(started))
+    const { loop, reconnected, probed } = await start(connection, started)
+
+    info.type = 'cellular'
+    info.dispatchEvent(new Event('change'))
+    info.rtt = 650
+    info.dispatchEvent(new Event('change'))
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(probed).not.toHaveBeenCalled()
     expect(reconnected).toHaveBeenCalledTimes(1)
     expect(started).toHaveBeenCalledTimes(2)
     loop.stop()
   })
 
-  it('keeps the legacy reconnect fallback when carrier fields are unavailable', async () => {
+  it('cancels a pre-suspend switch timer when foreground lifecycle events arrive', async () => {
     vi.useFakeTimers()
-    const info = new EventTarget() as EventTarget & { type?: string; effectiveType?: string; rtt?: number }
+    const documentTarget = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+    const info = Object.assign(new EventTarget(), { type: 'wifi', effectiveType: '4g', rtt: 50 })
+    const connection = mount(info, documentTarget)
+    const started = vi.fn<() => void>()
+    connection.registerGenerationSource(source(started))
+    const { loop, reconnected } = await start(connection, started)
+
+    info.type = 'cellular'
+    info.dispatchEvent(new Event('change'))
+    // Gateway's foreground owner performs an immediate recovery of its own.
+    documentTarget.addEventListener('visibilitychange', () => { connection.reconnect() })
+    documentTarget.dispatchEvent(new Event('visibilitychange'))
+    const windowTarget = globalThis.window
+    windowTarget.dispatchEvent(new Event('pageshow'))
+    windowTarget.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(reconnected).toHaveBeenCalledTimes(1)
+    expect(started).toHaveBeenCalledTimes(2)
+    loop.stop()
+  })
+
+  it('keeps a real switch when lifecycle rereads start no newer recovery', async () => {
+    vi.useFakeTimers()
+    const documentTarget = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+    const info = Object.assign(new EventTarget(), { type: 'wifi', effectiveType: '4g', rtt: 50 })
+    const connection = mount(info, documentTarget)
+    const started = vi.fn<() => void>()
+    connection.registerGenerationSource(source(started))
+    const { loop, reconnected } = await start(connection, started)
+
+    info.type = 'cellular'
+    info.dispatchEvent(new Event('change'))
+    globalThis.window.dispatchEvent(new Event('pageshow'))
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(reconnected).toHaveBeenCalledTimes(1)
+    expect(started).toHaveBeenCalledTimes(2)
+    loop.stop()
+  })
+
+  it('invalidates a pending switch after an offline to online recovery', async () => {
+    vi.useFakeTimers()
+    const info = Object.assign(new EventTarget(), { type: 'wifi', effectiveType: '4g', rtt: 50 })
     const connection = mount(info)
     const started = vi.fn<() => void>()
     connection.registerGenerationSource(source(started))
     const { loop, reconnected } = await start(connection, started)
 
+    info.type = 'cellular'
     info.dispatchEvent(new Event('change'))
+    Object.assign(globalThis.window.navigator, { onLine: false })
+    globalThis.window.dispatchEvent(new Event('offline'))
+    Object.assign(globalThis.window.navigator, { onLine: true })
+    globalThis.window.dispatchEvent(new Event('online'))
     await vi.advanceTimersByTimeAsync(1_500)
 
     expect(reconnected).toHaveBeenCalledTimes(1)
     expect(started).toHaveBeenCalledTimes(2)
+    loop.stop()
+  })
+
+  it('uses a health probe rather than a hard reconnect when carrier type is unavailable', async () => {
+    vi.useFakeTimers()
+    const info = new EventTarget() as EventTarget & { type?: string; effectiveType?: string; rtt?: number }
+    const connection = mount(info)
+    const started = vi.fn<() => void>()
+    connection.registerGenerationSource(source(started))
+    const { loop, reconnected, probed } = await start(connection, started)
+
+    info.dispatchEvent(new Event('change'))
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(probed).toHaveBeenCalledTimes(1)
+    expect(reconnected).not.toHaveBeenCalled()
+    expect(started).toHaveBeenCalledTimes(1)
+    loop.stop()
+  })
+
+  it('ignores an RTT/downlink-only change even when carrier type is unavailable', async () => {
+    vi.useFakeTimers()
+    const info = Object.assign(new EventTarget(), { rtt: 50, downlink: 10 }) as EventTarget & {
+      type?: string
+      effectiveType?: string
+      rtt?: number
+      downlink?: number
+    }
+    const connection = mount(info)
+    const started = vi.fn<() => void>()
+    connection.registerGenerationSource(source(started))
+    const { loop, reconnected, probed } = await start(connection, started)
+
+    info.rtt = 650
+    info.downlink = 1
+    info.dispatchEvent(new Event('change'))
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(probed).not.toHaveBeenCalled()
+    expect(reconnected).not.toHaveBeenCalled()
+    expect(started).toHaveBeenCalledTimes(1)
     loop.stop()
   })
 
@@ -119,11 +233,11 @@ describe('browser network changes', () => {
     connection.registerGenerationSource(source(started))
     const { loop, reconnected } = await start(connection, started)
 
-    info.effectiveType = '3g'
+    info.type = 'cellular'
     info.dispatchEvent(new Event('change'))
     await vi.advanceTimersByTimeAsync(1_000)
     // The first timer is still pending; this second change replaces it.
-    info.type = 'cellular'
+    info.type = 'ethernet'
     info.dispatchEvent(new Event('change'))
     await vi.advanceTimersByTimeAsync(600)
 
@@ -132,6 +246,37 @@ describe('browser network changes', () => {
     await vi.advanceTimersByTimeAsync(1_000)
     expect(reconnected).toHaveBeenCalledTimes(1)
     expect(started).toHaveBeenCalledTimes(2)
+    loop.stop()
+  })
+
+  it('does not let an old switch timer interrupt automatic socket-loss recovery', async () => {
+    vi.useFakeTimers()
+    const info = Object.assign(new EventTarget(), { type: 'wifi', effectiveType: '4g', rtt: 50 })
+    const connection = mount(info)
+    const started = vi.fn<() => void>()
+    const firstLoss = Promise.withResolvers<undefined>()
+    let calls = 0
+    connection.registerGenerationSource((signal, ready) => {
+      calls++
+      started()
+      ready({ home: '/home/remote' })
+      return new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+        if (calls === 1) void firstLoss.promise.then(resolve)
+      })
+    })
+    const { loop, reconnected } = await start(connection, started)
+
+    info.type = 'cellular'
+    info.dispatchEvent(new Event('change'))
+    firstLoss.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(started).toHaveBeenCalledTimes(2)
+    expect(reconnected).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(started).toHaveBeenCalledTimes(2)
+    expect(reconnected).toHaveBeenCalledTimes(1)
     loop.stop()
   })
 
@@ -167,7 +312,7 @@ describe('browser network changes', () => {
     connection.registerGenerationSource(source(started))
     const { loop, reconnected } = await start(connection, started)
 
-    info.effectiveType = '3g'
+    info.type = 'cellular'
     info.dispatchEvent(new Event('change'))
     loop.stop()
     await vi.advanceTimersByTimeAsync(2_000)

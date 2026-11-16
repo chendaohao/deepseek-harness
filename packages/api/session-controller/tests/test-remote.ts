@@ -79,7 +79,7 @@ export interface TestSessionRemote {
   search(request: SessionSearchRequest, signal?: AbortSignal): Promise<RemoteResult<SessionSearchValue>>
   create(request: SessionCreateRequest): Promise<RemoteResult<SessionCreateValue>>
   selectModel(request: SessionSelectModelRequest): Promise<RemoteResult<SessionSelectModelValue>>
-  modelCatalog(): Promise<RemoteResult<ModelCatalog>>
+  modelCatalog(signal?: AbortSignal): Promise<RemoteResult<ModelCatalog>>
   rename(request: SessionRenameRequest): Promise<RemoteResult<SessionRenameValue>>
   setPin(request: SessionSetPinRequest): Promise<RemoteResult<SessionSetPinValue>>
   fork(request: SessionForkRequest): Promise<RemoteResult<SessionForkValue>>
@@ -393,7 +393,7 @@ export async function createSessionTestRemote(
     ),
     create: request => remoteResult(() => direct.create(request)),
     selectModel: request => remoteResult(() => direct.selectModel(request)),
-    modelCatalog: () => remoteResult(() => direct.modelCatalog()),
+    modelCatalog: (signal?: AbortSignal) => remoteResult(() => direct.modelCatalog(signal ?? new AbortController().signal)),
     rename: request => remoteResult(() => direct.rename(request)),
     setPin: request => remoteResult(() => direct.setPin(request)),
     fork: request => remoteResult(() => direct.fork(request)),

@@ -149,6 +149,8 @@ export interface ConnectionInstallOptions {
 export interface ConnectionHandle {
   /** Forwarded-event participation selected at installation. */
   readonly interactions: ConnectionInteractions
+  /** Resolved installation timing; omission disables Gateway's separate dial deadline. start() overrides apply only to that loop. */
+  readonly recovery?: Readonly<Required<ConnectionRecoveryConfig>>
   /**
    * Whether the privileged surface is reachable: the page authority is
    * loopback, the transport declares the page owns the Host
@@ -203,6 +205,8 @@ interface ConnectionOwner {
 interface NetworkInformationTarget {
   readonly type?: string
   readonly effectiveType?: string
+  readonly rtt?: number
+  readonly downlink?: number
   addEventListener(type: 'change', listener: () => void): void
   removeEventListener(type: 'change', listener: () => void): void
 }
@@ -225,8 +229,8 @@ interface BrowserLifecycleTarget {
 }
 
 /**
- * Quiet period an effective-connection change waits out before it interrupts
- * active work (ms).
+ * Quiet period a carrier-type change waits out before it interrupts active work
+ * (ms).
  *
  * A radio transition is a burst, not an edge: Android reports several
  * `change` events as it re-associates, and each one would otherwise abort a
@@ -243,6 +247,19 @@ function watchBrowserNetwork(controller: ConnectionController): () => void {
   const initiallyAvailable = network?.onLine
   if (browser === undefined || network === undefined || initiallyAvailable === undefined) return () => {}
   const page = browser.document
+  // A known carrier-type transition can strand sockets on the old leg.
+  // effectiveType is only a quality estimate, so it earns a bounded probe;
+  // without type, online/offline and liveness remain the hard-loss signals.
+  const networkInfo = network.connection
+  let previousType = networkInfo?.type
+  let previousEffectiveType = networkInfo?.effectiveType
+  let previousRtt = networkInfo?.rtt
+  let previousDownlink = networkInfo?.downlink
+  let switchTimer: ReturnType<typeof setTimeout> | undefined
+  const cancelSwitch = (): void => {
+    if (switchTimer !== undefined) clearTimeout(switchTimer)
+    switchTimer = undefined
+  }
   const online = (): void => { controller.setNetworkAvailable(true) }
   const offline = (): void => { controller.setNetworkAvailable(false) }
   // Ask the browser again instead of trusting the cached verdict. A phone freezes
@@ -263,28 +280,30 @@ function watchBrowserNetwork(controller: ConnectionController): () => void {
     if (network.onLine === false) controller.reconnect()
   }
   controller.setNetworkAvailable(initiallyAvailable)
-  // Network Information also fires for RTT and downlink estimates. Only a
-  // carrier identity or effective-type change proves a switch; when the browser
-  // exposes neither field, retain the event as the only available switch signal.
-  const networkInfo = network.connection
-  let previousType = networkInfo?.type
-  let previousEffectiveType = networkInfo?.effectiveType
-  let hasCarrierFields = previousType !== undefined || previousEffectiveType !== undefined
-  let switchTimer: ReturnType<typeof setTimeout> | undefined
   const switched = (): void => {
     const nextType = networkInfo?.type
     const nextEffectiveType = networkInfo?.effectiveType
-    hasCarrierFields ||= nextType !== undefined || nextEffectiveType !== undefined
-    const unchanged = hasCarrierFields
-      && nextType === previousType
-      && nextEffectiveType === previousEffectiveType
+    const nextRtt = networkInfo?.rtt
+    const nextDownlink = networkInfo?.downlink
+    // Missing type is unknown, never evidence of a carrier transition.
+    const typeChanged = previousType !== undefined && nextType !== undefined && nextType !== previousType
+    const qualityChanged = nextEffectiveType !== previousEffectiveType
+    const estimateChanged = nextRtt !== previousRtt || nextDownlink !== previousDownlink
     previousType = nextType
     previousEffectiveType = nextEffectiveType
-    if (unchanged) return
-    if (switchTimer !== undefined) clearTimeout(switchTimer)
+    previousRtt = nextRtt
+    previousDownlink = nextDownlink
+    if (!typeChanged) {
+      if (qualityChanged || (nextType === undefined && !estimateChanged)) controller.requestProbe()
+      return
+    }
+    cancelSwitch()
+    const recoveryVersion = controller.currentRecoveryVersion
     switchTimer = setTimeout(() => {
       switchTimer = undefined
-      controller.reconnect()
+      // A newer socket loss, retry, explicit reconnect, or online transition
+      // already owns recovery of the generation this timer intended to replace.
+      if (controller.currentRecoveryVersion === recoveryVersion) controller.reconnect()
     }, NETWORK_SWITCH_DEBOUNCE_MS)
     const handle = switchTimer as { unref?: () => void }
     handle.unref?.()
@@ -295,8 +314,7 @@ function watchBrowserNetwork(controller: ConnectionController): () => void {
   page?.addEventListener('visibilitychange', foreground)
   networkInfo?.addEventListener('change', switched)
   return () => {
-    if (switchTimer !== undefined) clearTimeout(switchTimer)
-    switchTimer = undefined
+    cancelSwitch()
     browser.removeEventListener('online', online)
     browser.removeEventListener('offline', offline)
     browser.removeEventListener('pageshow', reread)
@@ -313,7 +331,7 @@ function watchBrowserNetwork(controller: ConnectionController): () => void {
 export function installConnection(ctx: Context, options: ConnectionInstallOptions = {}): void {
   const pageLocation = options.location
   const transport = options.transport
-  const recovery = options.recovery ?? {}
+  const recovery = resolveConnectionConfig(options.recovery)
   const interactions = options.interactions ?? (pageLocation === undefined ? 'none' : 'answer')
   const rpc = transport?.rpc ?? createWebConnectionRpc(transport?.fetch, transport?.openStream)
   let generationSource: ConnectionGenerationSource | undefined
@@ -356,6 +374,7 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
   const isLoopback = transport?.ownsHost === true || pageLocation === undefined || isLoopbackHostname(pageLocation.hostname)
   const handle: ConnectionHandle = {
     interactions,
+    recovery,
     openWebSocket: path => openConnectionWebSocket(path, transport?.createWebSocket, transport?.streamBaseUrl),
     isLoopback,
     generation: {

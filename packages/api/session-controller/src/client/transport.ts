@@ -147,7 +147,29 @@ export function createSessionControlStream(
 ): SessionControlStream {
   const stream = remote.$stream<SessionControlFrame>({
     name: 'session control stream',
-    open: signal => remote.session.control(signal),
+    open: (signal) => {
+      const source = remote.session.control(signal)
+      const startedAt = performance.now()
+      let settled = false
+      const report = (outcome: 'ok' | 'error' | 'cancelled'): void => {
+        if (settled) return
+        settled = true
+        const durationMs = Math.round(performance.now() - startedAt)
+        console.info(`[recovery-timing] phase=control-baseline outcome=${outcome} durationMs=${String(durationMs)}`)
+      }
+      return (async function* (): AsyncGenerator<SessionControlFrame, void, undefined> {
+        try {
+          for await (const frame of source) {
+            if (frame.type === 'baseline') report('ok')
+            yield frame
+          }
+          report(signal.aborted ? 'cancelled' : 'error')
+        } catch (error) {
+          report(signal.aborted ? 'cancelled' : 'error')
+          throw error
+        }
+      })()
+    },
     ended: accepted => accepted
       ? new RemoteStreamCarrierError('session control stream ended without a terminal result')
       : new Error('session control stream ended before its opening snapshot'),

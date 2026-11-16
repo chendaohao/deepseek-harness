@@ -72,12 +72,17 @@ export class ModelDirectory {
   }
 
   /**
-   * Ensure the Host generation's shared available catalog is loaded.
-   * @returns the fresh directory value.
+   * Ensure the shared available catalog is loaded. A failed replacement keeps
+   * the last usable directory available and reports the error on its snapshot.
+   * @returns the fresh directory, or the retained directory with its load error.
    */
   async load(): Promise<ModelDirectoryState> {
     this.assertAvailable()
-    await this.catalog.load()
+    try {
+      await this.catalog.load()
+    } catch (error) {
+      if (this.catalog.store.getSnapshot().value === null) throw error
+    }
     this.syncInputs()
     return this.store.getSnapshot()
   }

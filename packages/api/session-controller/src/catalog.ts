@@ -15,12 +15,15 @@ import type {
  * Build the browser model catalog without requiring a Session.
  * @param ctx - Host context carrying the live LLM registry.
  * @param defaultSelection - deployment default used before a Session selects a model.
+ * @param signal - optional cancellation for the complete catalog read; provider failures remain isolated only while it is active.
  * @returns successful non-empty provider groups and isolated provider failures.
  */
 export async function buildModelCatalog(
   ctx: Context,
   defaultSelection: ModelSelection = ctx.agentDefaultModel.currentSelection(),
+  signal?: AbortSignal,
 ): Promise<ModelCatalog> {
+  signal?.throwIfAborted()
   const providers = ctx.llm.listProviders()
   const catalog = await Promise.all(providers.map(async (provider) => {
     try {
@@ -52,6 +55,7 @@ export async function buildModelCatalog(
         group: { id: provider.id, name: provider.name, models: entries },
       }
     } catch (error) {
+      if (signal?.aborted === true) signal.throwIfAborted()
       return {
         kind: 'failure' as const,
         failure: {
@@ -62,6 +66,7 @@ export async function buildModelCatalog(
       }
     }
   }))
+  signal?.throwIfAborted()
   const groups = catalog.flatMap(item => item.kind === 'group' ? [item.group] : [])
     .filter(group => group.models.length > 0)
   return {

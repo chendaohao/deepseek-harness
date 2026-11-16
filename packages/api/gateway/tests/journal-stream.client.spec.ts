@@ -250,6 +250,28 @@ function separableFactory(
 }
 
 describe('RemoteJournalStream', () => {
+  it('reports cold and continued opening timings at their publication points', async () => {
+    const fixture = journalFixture(
+      [
+        { frames: [opened(0, page('initial', [0]))], terminal: new RemoteStreamCarrierError('lost') },
+        { frames: [opened(0, { ...page('continued', []), continued: true })], hold: true },
+      ],
+      [],
+    )
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      await fixture.journal.open({})
+      await vi.waitFor(() => { expect(fixture.changes).toHaveLength(2) })
+      const rows = info.mock.calls.map(([row]) => String(row)).filter(row => row.includes('phase=history-continuation'))
+      expect(rows).toHaveLength(2)
+      expect(rows[0]).toContain('outcome=ok continued=false durationMs=')
+      expect(rows[1]).toContain('outcome=ok continued=true durationMs=')
+    } finally {
+      await fixture.journal.dispose()
+      info.mockRestore()
+    }
+  })
+
   it('publishes cursorless notifications without advancing the durable page cursor', async () => {
     const live = Promise.withResolvers<ScriptedFrame>()
     const fixture = journalFixture(

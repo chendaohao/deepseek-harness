@@ -79,7 +79,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
   let groups = GROUPS
   let selectionFailure: RemoteError<'session/writer-held'> | undefined
   const sessionRemote = {
-    modelCatalog: () => {
+    modelCatalog: (_signal?: AbortSignal) => {
       calls.models += 1
       if (catalogFailure) return Promise.reject(new Error('catalog offline'))
       return Promise.resolve({
@@ -394,22 +394,27 @@ describe('ui-model-selection dual entry', () => {
     expect(face.directory.getSnapshot().pending).toBeNull()
   })
 
-  it('hides the effective selection until the reconnected catalog validates it', async () => {
+  it('retains the effective selection while a Host-reset replacement loads and after it fails', async () => {
     const b = await bench()
     b.mint('s1')
     const face = b.seat().inject!(sid('s1'))
     await face.select({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
     b.setHostCurrent({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+    b.setCatalogFailure(true)
 
     b.ctx.emit('connection/reset')
     expect(face.directory.getSnapshot()).toMatchObject({
-      current: null,
+      current: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'high' },
+      groups: GROUPS,
+      retainedEffort: 'High',
       status: 'loading',
     })
-    face.load()
-    expect(face.directory.getSnapshot()).toMatchObject({
-      current: null,
-      status: 'loading',
+    await expect(b.ctx.modelDirectories.directoryFor(sid('s1')).load()).resolves.toMatchObject({
+      current: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'high' },
+      groups: GROUPS,
+      retainedEffort: 'High',
+      status: 'error',
+      error: 'catalog offline',
     })
   })
 
@@ -472,8 +477,12 @@ describe('ui-model-selection dual entry', () => {
       await vi.waitFor(() => {
         expect(face.directory.getSnapshot()).toMatchObject({
           current: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
-          groups: GROUPS, routable: null, status: 'error', error: 'catalog offline',
+          groups: GROUPS, routable: null, status: 'error', error: 'catalog offline', retainedEffort: 'High',
         })
+      })
+      await expect(b.ctx.modelDirectories.directoryFor(sid('s1')).load()).resolves.toMatchObject({
+        current: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+        groups: GROUPS, status: 'error', error: 'catalog offline', retainedEffort: 'High',
       })
       expect(b.blockOf('s1')).toBeUndefined()
       b.setCatalogFailure(false)

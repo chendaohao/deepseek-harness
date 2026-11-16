@@ -46,7 +46,7 @@ const UPLINK_DONE: IteratorReturnResult<undefined> = { value: undefined, done: t
 /** Maximum unconsumed downlink frames per logical stream before explicit carrier failure. */
 const REMOTE_STREAM_INBOX_MAX_FRAMES = 10_000
 
-/** Quiet-socket deadline and the page-lifecycle seams it reads. */
+/** Quiet-socket and bounded health-probe deadlines with the page-lifecycle seams they read. */
 export interface MuxLivenessOptions {
   /**
    * Milliseconds of complete downlink silence after which the socket is treated
@@ -55,6 +55,8 @@ export interface MuxLivenessOptions {
    * keep failing every logical stream behind one dead socket. 0 disables.
    */
   readonly timeoutMs: number
+  /** Milliseconds an OPEN socket has to receive any frame during a requested health check. 0 disables probes. */
+  readonly probeTimeoutMs: number
   /** Whether the page is currently hidden; a thawed frozen page must not count its own freeze as silence. */
   readonly isHidden?: () => boolean
   /** Whether the browser reports no network access; silence then has an explanation other than a dead leg. */
@@ -63,7 +65,7 @@ export interface MuxLivenessOptions {
 
 /** Host-injected liveness timing, present when the serving Host sends liveness frames. */
 interface MuxLivenessGlobal {
-  __DSH_MUX_LIVENESS__?: { readonly timeoutMs?: unknown }
+  __DSH_MUX_LIVENESS__?: { readonly timeoutMs?: unknown; readonly probeTimeoutMs?: unknown }
 }
 
 /**
@@ -76,18 +78,23 @@ interface MuxLivenessGlobal {
  * worse than the stale leg the deadline exists to catch. The two halves
  * therefore ship as one deployment: a Host that injects the value is a Host that
  * emits the frames.
- * @returns the deadline and the live visibility reader.
+ * @returns the quiet-socket and health-probe deadlines plus live lifecycle readers.
  */
 export function resolveMuxLiveness(): MuxLivenessOptions {
-  const injected = (globalThis as MuxLivenessGlobal).__DSH_MUX_LIVENESS__?.timeoutMs
+  const injected = (globalThis as MuxLivenessGlobal).__DSH_MUX_LIVENESS__
   // Disarmed when absent: an unknown value is never treated as the default.
-  const timeoutMs = typeof injected === 'number' && Number.isFinite(injected) && injected >= 0
-    ? injected
+  const timeoutMs = typeof injected?.timeoutMs === 'number' && Number.isFinite(injected.timeoutMs) && injected.timeoutMs >= 0
+    ? injected.timeoutMs
+    : 0
+  const probeTimeoutMs = typeof injected?.probeTimeoutMs === 'number'
+      && Number.isFinite(injected.probeTimeoutMs) && injected.probeTimeoutMs >= 0
+    ? injected.probeTimeoutMs
     : 0
   const documentRef = (globalThis as { readonly document?: { readonly visibilityState?: string } }).document
   const navigatorRef = (globalThis as { readonly navigator?: { readonly onLine?: boolean } }).navigator
   return {
     timeoutMs,
+    probeTimeoutMs,
     ...documentRef === undefined ? {} : { isHidden: () => documentRef.visibilityState === 'hidden' },
     ...navigatorRef === undefined ? {} : { isOffline: () => navigatorRef.onLine === false },
   }
@@ -103,6 +110,8 @@ export class RemoteStreamMuxClient {
   private cancelCandidate: ((error: Error) => void) | undefined
   private keepAlive: Promise<void> | undefined
   private livenessTimer: ReturnType<typeof setTimeout> | undefined
+  private probeTimer: ReturnType<typeof setTimeout> | undefined
+  private probingSocket: ConnectionWebSocket | undefined
   private revision = 0
   private readonly streams = new Map<string, LogicalStream>()
   /**
@@ -123,12 +132,14 @@ export class RemoteStreamMuxClient {
   /**
    * @param openSocket - selected authenticated carrier; omission uses the browser socket.
    * @param waitForReconnect - answering Clients wait for Connection to replace a lost socket; passive Clients fail later opens immediately.
-   * @param liveness - quiet-socket deadline and the page-lifecycle seams it reads; omission resolves the served page's own timing.
+   * @param liveness - quiet-socket and health-probe deadlines with page-lifecycle readers; omission resolves the served page's timing.
+   * @param dialTimeoutMs - physical opening deadline in milliseconds; 0 leaves it to Connection's generation deadline.
    */
   constructor(
     private readonly openSocket: (path: string) => ConnectionWebSocket = () => new WebSocket(remoteStreamUrl()),
     private readonly waitForReconnect = false,
     private readonly liveness: MuxLivenessOptions = resolveMuxLiveness(),
+    private readonly dialTimeoutMs = 0,
   ) {}
 
   /** Ensure a physical attempt exists, following the current attempt once if needed. */
@@ -141,8 +152,12 @@ export class RemoteStreamMuxClient {
     else void pending.then(() => { this.maintain() })
   }
 
-  /** Cancel the current socket or retry wait and start a fresh attempt immediately. */
-  reconnect(): void {
+  /**
+   * Cancel the current socket or retry wait and start a fresh attempt.
+   * Automatic recovery keeps a healthy pending dial; explicit reconnects and expired handshakes replace it.
+   * @param replacePending - whether to cancel and replace an in-flight physical dial.
+   */
+  reconnect(replacePending = true): void {
     if (!this.running || this.disposed) return
     // Connection asks for a replacement because the generation it published is
     // gone, and a lost generation is usually this client's own deliberate
@@ -160,6 +175,10 @@ export class RemoteStreamMuxClient {
       this.recycleSuperseded = false
       this.failure = undefined
       if (this.keepAlive === undefined) this.maintain()
+      return
+    }
+    if (!replacePending && this.keepAlive !== undefined) {
+      this.failure = undefined
       return
     }
     this.recycleSuperseded = false
@@ -308,6 +327,7 @@ export class RemoteStreamMuxClient {
       this.running = false
       const error = new Error('api gateway: Remote stream client disposed')
       this.disarmLiveness()
+      this.disarmProbe()
       this.failAll(error)
       for (const waiter of [...this.waiters]) waiter.reject(error)
       this.cancelCandidate?.(error)
@@ -364,6 +384,44 @@ export class RemoteStreamMuxClient {
   }
 
   /**
+   * Give an OPEN socket one bounded window to prove its leg with any downlink frame.
+   * A successful probe restores the ordinary quiet-socket deadline; timeout or loss
+   * follows carrier recovery. Pending dials are shared, never duplicated.
+   */
+  probe(): void {
+    if (!this.running || this.disposed) return
+    const socket = this.socket
+    if (socket === undefined) {
+      if (this.keepAlive === undefined) this.maintain()
+      return
+    }
+    if (socket.readyState !== 1) {
+      this.recycle(socket, new RemoteStreamCarrierError('api gateway: Remote stream probe found a closed socket'))
+      return
+    }
+    if (this.probingSocket === socket || this.liveness.probeTimeoutMs <= 0) return
+    this.disarmLiveness()
+    this.probingSocket = socket
+    const timeoutMs = this.liveness.probeTimeoutMs
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined
+      if (this.probingSocket !== socket || this.socket !== socket) return
+      this.probingSocket = undefined
+      this.recycle(socket, new RemoteStreamCarrierError(
+        `api gateway: Remote stream probe heard nothing within ${String(timeoutMs)} ms`,
+      ))
+    }, timeoutMs)
+    const timer = this.probeTimer as { unref?: () => void }
+    timer.unref?.()
+  }
+
+  private disarmProbe(): void {
+    if (this.probeTimer !== undefined) clearTimeout(this.probeTimer)
+    this.probeTimer = undefined
+    this.probingSocket = undefined
+  }
+
+  /**
    * Replace the dead socket with a fresh dial, failing its logical streams with
    * a carrier error their domain supervisors reopen with fresh snapshots.
    * @param socket - the live socket whose silence or foreground return ended it.
@@ -373,15 +431,16 @@ export class RemoteStreamMuxClient {
     this.socket = undefined
     this.recycleSuperseded = true
     this.disarmLiveness()
+    this.disarmProbe()
     this.failAll(error)
-    socket.close(4001, 'socket recycled')
+    if (socket.readyState < 2) socket.close(4001, 'socket recycled')
     this.keepAlive = undefined
     this.maintain()
   }
 
   /**
-   * Force one fresh physical socket: the browser's foreground return on a
-   * phone web. A suspended page's TCP leg can drop frames or die without a
+   * Force one fresh physical socket for the offline foreground fallback or an
+   * explicit carrier reset. A suspended page's TCP leg can drop frames or die
    * close event while still looking healthy, so any live socket is recycled —
    * its logical streams fail with a carrier error and their domain
    * supervisors reopen with fresh snapshots — and a hung dial is cut so the
@@ -389,14 +448,17 @@ export class RemoteStreamMuxClient {
    * never fires.
    */
   resume(): void {
-    if (this.disposed) return
+    if (!this.running || this.disposed) return
+    // Both an open socket and a pending candidate are replaced below, so the
+    // replacement request their lost generation produces is already satisfied.
+    this.recycleSuperseded = true
+    this.disarmProbe()
     const socket = this.socket
     const error = new RemoteStreamCarrierError(
       'api gateway: Remote stream socket recycled on foreground return',
     )
     if (socket !== undefined) {
       this.socket = undefined
-      this.recycleSuperseded = true
       this.disarmLiveness()
       this.failAll(error)
       socket.close(4001, 'foreground resync')
@@ -419,8 +481,14 @@ export class RemoteStreamMuxClient {
     void closed.then(() => { this.socketClosures.delete(closed) })
     const connecting = new Promise<ConnectionWebSocket>((resolve, reject) => {
       let settled = false
+      let dialTimer: ReturnType<typeof setTimeout> | undefined
+      const clearDialTimer = (): void => {
+        if (dialTimer !== undefined) clearTimeout(dialTimer)
+        dialTimer = undefined
+      }
       const rejectCandidate = (error: Error): void => {
         settled = true
+        clearDialTimer()
         socket.removeEventListener('open', opened)
         socket.removeEventListener('message', received)
         this.cancelCandidate = undefined
@@ -431,6 +499,7 @@ export class RemoteStreamMuxClient {
       }
       const opened = (): void => {
         settled = true
+        clearDialTimer()
         this.cancelCandidate = undefined
         this.socket = socket
         this.armLiveness(socket)
@@ -466,6 +535,15 @@ export class RemoteStreamMuxClient {
       socket.addEventListener('error', failed)
       socket.addEventListener('message', received)
       socket.addEventListener('close', closed, { once: true })
+      if (this.dialTimeoutMs > 0) {
+        dialTimer = setTimeout(() => {
+          rejectCandidate(new RemoteStreamCarrierError(
+            `api gateway: Remote stream WebSocket did not open within ${String(this.dialTimeoutMs)} ms`,
+          ))
+        }, this.dialTimeoutMs)
+        const timer = dialTimer as { unref?: () => void }
+        timer.unref?.()
+      }
     })
     return connecting
   }
@@ -502,6 +580,7 @@ export class RemoteStreamMuxClient {
 
   private receive(socket: ConnectionWebSocket, data: unknown): void {
     if (socket !== this.socket) return
+    if (this.probingSocket === socket) this.disarmProbe()
     try {
       if (typeof data !== 'string') throw new Error('api gateway: Remote stream WebSocket requires text messages')
       const frame = parseRemoteStreamServerMessage(data)
@@ -530,12 +609,19 @@ export class RemoteStreamMuxClient {
     ),
   ): void {
     if (this.socket !== socket) return
+    const probeFailed = this.probingSocket === socket
     this.socket = undefined
     this.disarmLiveness()
+    this.disarmProbe()
     if (!this.waitForReconnect) this.failure = error
     this.failAll(error)
     if (!this.waitForReconnect) {
       for (const waiter of [...this.waiters]) waiter.reject(error)
+    }
+    if (probeFailed && this.running && !this.disposed) {
+      this.recycleSuperseded = true
+      this.keepAlive = undefined
+      this.maintain()
     }
   }
 
@@ -544,9 +630,17 @@ export class RemoteStreamMuxClient {
     if (this.socket?.readyState === 1 || this.keepAlive !== undefined) return
     const revision = this.revision
     this.failure = undefined
+    const startedAt = performance.now()
     const task = this.connect().then(
-      () => undefined,
+      () => {
+        const durationMs = Math.round(performance.now() - startedAt)
+        console.info(`[recovery-timing] phase=dial outcome=ok durationMs=${String(durationMs)}`)
+        return undefined
+      },
       (error: unknown) => {
+        const outcome = this.disposed || this.revision !== revision || this.recycleSuperseded ? 'cancelled' : 'error'
+        const durationMs = Math.round(performance.now() - startedAt)
+        console.info(`[recovery-timing] phase=dial outcome=${outcome} durationMs=${String(durationMs)}`)
         if (!this.running) return
         const failure = error instanceof RemoteStreamCarrierError ? error
           : new RemoteStreamCarrierError('api gateway: Remote stream WebSocket failed to open', { cause: error })
@@ -698,8 +792,10 @@ function remoteStreamUrl(): string {
 
 /** Injection seams for {@link installForegroundResync}. */
 export interface ForegroundResyncOptions {
-  /** Immediate Connection recovery to run before the mux recycle. */
+  /** Immediate Connection recovery for the offline fallback; omission only recycles the mux. */
   readonly reconnect?: () => void
+  /** Whether the browser reports no network access; omission reads `navigator.onLine`. */
+  readonly isOffline?: () => boolean
   /** Phone-web gate; defaults to {@link isPhoneWeb}. */
   readonly isPhone?: () => boolean
   /** Page-lifecycle targets; defaults to the browser `document` and `window`. */
@@ -725,13 +821,13 @@ export function isPhoneWeb(): boolean {
 }
 
 /**
- * Wire the browser's foreground return to one forced socket recycle, and
- * return the uninstaller. Phone web only by design: a suspended mobile page
- * loses frames and can lose its TCP leg without a close event, while a
- * desktop tab switch keeps the socket healthy and must not churn every open
- * stream. Outside a browser or off a phone this installs nothing.
- * @param client - the mux client whose socket the foreground return recycles.
- * @param options - Connection recovery, phone gate, and page-lifecycle seams.
+ * Wire real phone background-to-foreground transitions to a bounded mux health
+ * check, and return the uninstaller. A healthy socket and its streams stay open;
+ * only a failed probe recycles them. A browser still reporting offline keeps the
+ * forced Connection recovery and socket replacement fallback. Initial visible or
+ * non-persisted pageshow events install no recovery of their own.
+ * @param client - the mux client whose socket the foreground return probes.
+ * @param options - offline recovery, phone gate, and page-lifecycle seams.
  * @returns an uninstaller.
  */
 export function installForegroundResync(
@@ -741,6 +837,7 @@ export function installForegroundResync(
   if (!(options.isPhone ?? isPhoneWeb)()) return noop
   const globals = globalThis as {
     document?: Document
+    navigator?: { readonly onLine?: boolean }
     window?: EventTarget
   }
   const visibilityTarget = options.targets?.visibility ?? globals.document
@@ -750,21 +847,33 @@ export function installForegroundResync(
   const readVisibility = options.visibilityState ?? (documentRef === undefined
     ? (): string => 'visible'
     : (): string => documentRef.visibilityState)
+  const readOffline = options.isOffline ?? ((): boolean => globals.navigator?.onLine === false)
+  let resyncRequired = false
   const resume = (): void => {
-    options.reconnect?.()
-    client.resume()
+    if (!resyncRequired) return
+    resyncRequired = false
+    if (readOffline()) {
+      options.reconnect?.()
+      client.resume()
+    } else {
+      client.probe()
+    }
   }
   const onVisibility = (): void => {
     if (readVisibility() === 'visible') resume()
+    else resyncRequired = true
   }
   const onPageShow = (event: Event): void => {
     if ((event as PageTransitionEvent).persisted) resume()
   }
+  const onPageHide = (): void => { resyncRequired = true }
   visibilityTarget.addEventListener('visibilitychange', onVisibility)
   pageTarget.addEventListener('pageshow', onPageShow)
+  pageTarget.addEventListener('pagehide', onPageHide)
   return () => {
     visibilityTarget.removeEventListener('visibilitychange', onVisibility)
     pageTarget.removeEventListener('pageshow', onPageShow)
+    pageTarget.removeEventListener('pagehide', onPageHide)
   }
 }
 

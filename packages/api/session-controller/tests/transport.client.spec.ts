@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   RemoteStream,
   RemoteStreamCarrierError,
@@ -847,6 +847,38 @@ describe('Session Client stream adapters', () => {
     expect(remote.pageRequests).toEqual([{ address: ADDRESS, throughSeq: -1 }])
     await stream.dispose()
     expect(remote.signals[0]?.aborted).toBe(true)
+  })
+
+  it('reports control baseline success, pre-opening failure, and cancellation timings', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    onTestFinished(() => { info.mockRestore() })
+    const baseline: SessionControlFrame = { type: 'baseline', value: { projections: {} } }
+    const accepted = vi.fn()
+    const success = createSessionControlStream(sessionClient(new ScriptedSessionRemote([], [], [baseline])), {
+      accept: accepted,
+      failed: vi.fn(),
+    })
+    success.start()
+    await vi.waitFor(() => { expect(accepted).toHaveBeenCalledOnce() })
+    await success.dispose()
+
+    const beforeFailed = vi.fn()
+    const before = createSessionControlStream(sessionClient(new ScriptedSessionRemote([], [], [], false)), {
+      accept: vi.fn(), failed: beforeFailed,
+    })
+    before.start()
+    await vi.waitFor(() => { expect(beforeFailed).toHaveBeenCalledOnce() })
+    await before.dispose()
+
+    const cancelled = createSessionControlStream(sessionClient(new ScriptedSessionRemote([], [], [], true)), {
+      accept: vi.fn(), failed: vi.fn(),
+    })
+    cancelled.start()
+    await cancelled.dispose()
+    const rows = info.mock.calls.map(([row]) => String(row)).filter(row => row.includes('phase=control-baseline'))
+    expect(rows.some(row => row.includes('outcome=ok durationMs='))).toBe(true)
+    expect(rows.some(row => row.includes('outcome=error durationMs='))).toBe(true)
+    expect(rows.some(row => row.includes('outcome=cancelled durationMs='))).toBe(true)
   })
 
   it('maps the Host-wide control baseline and deltas into one snapshot stream', async () => {

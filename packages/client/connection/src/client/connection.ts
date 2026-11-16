@@ -20,6 +20,9 @@ export interface ConnectionGeneration {
 const MANUAL_RECONNECT = new Error('connection: manual reconnect requested')
 const NETWORK_STATE_CHANGED = new Error('connection: browser network state changed')
 
+/** Readiness expiry makes its pending physical dial stale, unlike an ordinary automatic retry. */
+class GenerationReadyTimeoutError extends Error {}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const t = setTimeout(done, ms)
@@ -51,8 +54,10 @@ export interface ConnectionSinks {
   onConnected?: (host: ConnectionHostInfo) => void
   /** State transitions after the initial attempt has an outcome. Equivalent states are deduplicated. */
   onStateChange?: (state: ConnectionState) => void
-  /** Start one fresh physical-carrier attempt before each logical retry. */
-  onReconnectRequested?: () => void
+  /** Start one physical-carrier attempt before a logical retry. `replacePending` is true for explicit reconnects and expired handshakes. */
+  onReconnectRequested?: (replacePending: boolean) => void
+  /** Check the current physical carrier without replacing a healthy socket or duplicating a pending dial. */
+  onProbeRequested?: () => void
 }
 
 /**
@@ -82,6 +87,8 @@ export class ConnectionController {
   private running = false
   private immediateRetry = false
   private networkAvailable = true
+  private recoveryVersion = 0
+  private replacePendingOnRetry = false
   private lastState: ConnectionState | undefined
   private readonly config: Required<ConnectionRecoveryConfig>
 
@@ -91,6 +98,11 @@ export class ConnectionController {
     config: ConnectionRecoveryConfig = {},
   ) {
     this.config = resolveConnectionConfig(config)
+  }
+
+  /** Recovery version captured by delayed network-switch interrupts. @returns the current version. */
+  get currentRecoveryVersion(): number {
+    return this.recoveryVersion
   }
 
   /** Idempotent: begin the connect/pump/reconnect loop. */
@@ -109,9 +121,16 @@ export class ConnectionController {
     this.retryDelay = null
   }
 
+  /** Ask the physical-carrier owner for a bounded health check without forcing recovery. */
+  requestProbe(): void {
+    if (!this.isRunning()) return
+    this.callSink(() => { this.sinks.onProbeRequested?.() })
+  }
+
   /** Reset the retry sequence and replace the current generation or retry delay immediately. */
   reconnect(): void {
     if (!this.running) return
+    this.recoveryVersion++
     this.attempt = 0
     this.immediateRetry = true
     this.emitState('connecting')
@@ -126,6 +145,7 @@ export class ConnectionController {
    */
   setNetworkAvailable(available: boolean): void {
     if (this.networkAvailable === available) return
+    this.recoveryVersion++
     this.networkAvailable = available
     this.attempt = 0
     this.immediateRetry = false
@@ -175,12 +195,10 @@ export class ConnectionController {
         continue
       }
 
-      let manualAttempt = false
       if (retry) {
         const immediate = this.immediateRetry
         this.immediateRetry = false
         if (immediate) this.attempt = 0
-        manualAttempt = immediate
         const attempt = ++this.attempt
         this.emitState('connecting')
         if (!this.isRunning()) return
@@ -194,12 +212,22 @@ export class ConnectionController {
           if (retryDelay.signal.aborted) continue
         }
         console.warn(`[connection] connection lost, retry #${String(attempt)}`)
-        this.callSink(() => { this.sinks.onReconnectRequested?.() })
+        const replacePending = immediate || this.replacePendingOnRetry
+        this.replacePendingOnRetry = false
+        this.callSink(() => { this.sinks.onReconnectRequested?.(replacePending) })
         if (!this.isRunning()) return
       }
 
       const gen = ++this.generation
       const ac = new AbortController()
+      const readyStartedAt = performance.now()
+      let readyTimingSettled = false
+      const reportReadyTiming = (outcome: 'ok' | 'error' | 'cancelled'): void => {
+        if (readyTimingSettled) return
+        readyTimingSettled = true
+        const durationMs = Math.round(performance.now() - readyStartedAt)
+        console.info(`[recovery-timing] phase=ready outcome=${outcome} durationMs=${String(durationMs)}`)
+      }
       this.current = ac
 
       let sourceReady = false
@@ -216,11 +244,16 @@ export class ConnectionController {
       const reportReady = (host: ConnectionHostInfo): void => {
         if (sourceReady || gen !== this.generation || !this.isGenerationActive(ac)) return
         sourceReady = true
+        reportReadyTiming('ok')
         resolveReady(host)
       }
 
       const failed = new Promise<void>((resolve) => {
         const settle = (): void => {
+          if (!sourceReady) reportReadyTiming(ac.signal.aborted ? 'cancelled' : 'error')
+          // Loss of an ordinary generation also supersedes a delayed network
+          // interrupt: the automatic retry now owns recovery of that socket.
+          if (this.isRunning()) this.recoveryVersion++
           if (gen === this.generation && !ac.signal.aborted) ac.abort()
           resolve()
         }
@@ -257,12 +290,16 @@ export class ConnectionController {
           this.callSink(() => { this.sinks.onConnected?.(host) })
         }
       } catch (error) {
+        // A readiness deadline starts automatic recovery before source cleanup
+        // settles, so stale delayed interrupts end at that same point. Its dial
+        // is stale too; an ordinary automatic retry keeps a healthy pending dial.
+        if (error instanceof GenerationReadyTimeoutError) this.replacePendingOnRetry = true
+        if (this.isRunning()) this.recoveryVersion++
         if (!ac.signal.aborted) ac.abort(error)
       }
 
       await failed
       if (!this.isRunning()) return
-      if (manualAttempt) this.attempt = 0
       retry = true
     }
   }
@@ -296,7 +333,7 @@ function waitForReady<T>(
       console.warn(`[connection] generation is still not ready after ${String(config.generationReadyWarnMs)}ms`)
     }, config.generationReadyWarnMs)
     const timeout = setTimeout(() => {
-      const error = new Error(`connection generation was not ready within ${String(config.generationReadyTimeoutMs)}ms`)
+      const error = new GenerationReadyTimeoutError(`connection generation was not ready within ${String(config.generationReadyTimeoutMs)}ms`)
       console.warn(`[connection] ${error.message}; cancelling generation`)
       finish({ error })
     }, config.generationReadyTimeoutMs)

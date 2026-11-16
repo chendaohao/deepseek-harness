@@ -438,6 +438,7 @@ describe('Typert Remote streams', () => {
       streamInboxBytes: 262_144,
       websocketCompression: 'deflate',
       muxLivenessTimeoutMs: 45_000,
+      muxProbeTimeoutMs: 5_000,
     }
     expect(TypertGatewayService.Config({})).toEqual(DEFAULTS)
     expect(TypertGatewayService.Config({ websocketHeartbeatIntervalMs: MAX_TIMER_DELAY_MS, streamInboxBytes: 1 }))
@@ -447,6 +448,8 @@ describe('Typert Remote streams', () => {
     // Zero is a meaningful value here: it disables the page-side deadline.
     expect(TypertGatewayService.Config({ muxLivenessTimeoutMs: 0 }))
       .toEqual({ ...DEFAULTS, muxLivenessTimeoutMs: 0 })
+    expect(TypertGatewayService.Config({ muxProbeTimeoutMs: 0 }))
+      .toEqual({ ...DEFAULTS, muxProbeTimeoutMs: 0 })
     for (const websocketHeartbeatIntervalMs of [0, 1.5, MAX_TIMER_DELAY_MS + 1]) {
       expect(() => TypertGatewayService.Config({ websocketHeartbeatIntervalMs })).toThrow()
     }
@@ -458,6 +461,9 @@ describe('Typert Remote streams', () => {
     }
     for (const muxLivenessTimeoutMs of [-1, 1.5, MAX_TIMER_DELAY_MS + 1]) {
       expect(() => TypertGatewayService.Config({ muxLivenessTimeoutMs })).toThrow()
+    }
+    for (const muxProbeTimeoutMs of [-1, 1.5, MAX_TIMER_DELAY_MS + 1]) {
+      expect(() => TypertGatewayService.Config({ muxProbeTimeoutMs })).toThrow()
     }
   })
 
@@ -482,13 +488,13 @@ describe('Typert Remote streams', () => {
   })
 
   it('injects the mux liveness deadline into every served page and withdraws it on disposal', async () => {
-    const { ctx } = await setup(true, { muxLivenessTimeoutMs: 7_000 })
+    const { ctx } = await setup(true, { muxLivenessTimeoutMs: 7_000, muxProbeTimeoutMs: 1_200 })
     const rows: IndexInjection[] = []
     ctx.emit('webserver/index-inject', rows, PAGE_PEER)
     expect(rows).toContainEqual({
       kind: 'global',
       name: '__DSH_MUX_LIVENESS__',
-      value: { timeoutMs: 7_000 },
+      value: { timeoutMs: 7_000, probeTimeoutMs: 1_200 },
     })
     await ctx.fiber.dispose()
     const after: IndexInjection[] = []

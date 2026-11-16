@@ -229,7 +229,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-gateway`
 
 - `inject`: `typert` · `remoteAccess`
-- `source`: [`packages/api/gateway/src/index.ts:161`](../packages/api/gateway/src/index.ts)
+- `source`: [`packages/api/gateway/src/index.ts:163`](../packages/api/gateway/src/index.ts)
 
 ```ts config-catalog
 /** Gateway transport configuration. */
@@ -247,6 +247,12 @@ export interface Config {
    * when this Host does not inject a value. @default 45000
    */
   readonly muxLivenessTimeoutMs?: number
+  /**
+   * Downlink window, in milliseconds, for a requested mux health probe. Any
+   * frame proves the OPEN socket healthy; timeout recycles it. 0 disables probes.
+   * @default 5000
+   */
+  readonly muxProbeTimeoutMs?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
   readonly websocketCompression?: 'none' | 'deflate'
 }
@@ -569,6 +575,8 @@ export interface ConnectionRecoveryConfig {
   backoffFactor?: number
   /** Maximum retry delay cap in ms; retries continue at this cap. Default: 10000. */
   backoffMaxMs?: number
+  /** Physical WebSocket opening deadline in ms. 0 disables. Default: 5000. */
+  dialTimeoutMs?: number
   /**
    * Delay before reporting a slow handshake, without cancelling it. Default: 3000.
    * Omitted when readiness, failure, cancellation, or the hard deadline occurs first.

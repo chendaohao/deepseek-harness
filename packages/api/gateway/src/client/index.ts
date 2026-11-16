@@ -171,6 +171,8 @@ class ClientRemoteService extends Service implements ClientRemote {
     this.streams = new RemoteStreamMuxClient(
       path => connection.openWebSocket(path),
       connection.interactions === 'answer',
+      undefined,
+      connection.recovery?.dialTimeoutMs,
     )
     if (connection.interactions === 'answer') {
       this.events = new ClientRemoteEvents(
@@ -195,8 +197,11 @@ class ClientRemoteService extends Service implements ClientRemote {
       if (connection.rpc.open === undefined) this.streams.start()
       loop = connection.start({
         onConnected: () => { this.ownerCtx.emit('connection/reset') },
-        onReconnectRequested: () => {
-          if (connection.rpc.open === undefined) this.streams.reconnect()
+        onReconnectRequested: (replacePending) => {
+          if (connection.rpc.open === undefined) this.streams.reconnect(replacePending)
+        },
+        onProbeRequested: () => {
+          if (connection.rpc.open === undefined) this.streams.probe()
         },
       })
     }

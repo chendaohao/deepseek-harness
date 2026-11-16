@@ -283,7 +283,7 @@ describe('connection node half', () => {
       ctx.emit('webserver/index-inject', rows, PAGE_PEER)
       expect(rows).toEqual([{
         kind: 'global', name: '__DSH_CONNECTION_RECOVERY__', value: {
-          backoffBaseMs: 500, backoffFactor: 2, backoffMaxMs: 10_000,
+          backoffBaseMs: 500, backoffFactor: 2, backoffMaxMs: 10_000, dialTimeoutMs: 5_000,
           generationReadyWarnMs: 3_000, generationReadyTimeoutMs: 25_000,
         },
       }])

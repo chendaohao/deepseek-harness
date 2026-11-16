@@ -423,6 +423,39 @@ describe('SessionManager query lifetime', () => {
     }
   })
 
+  it('aborts list on dispose and waits for its cancellation to settle', async ({ mock, remote }) => {
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    let signal: AbortSignal | undefined
+    remote.session.list.mockImplementation((_request, listSignal) => {
+      signal = listSignal
+      return response.promise
+    })
+    const manager = makeManager(mock, remote)
+    manager.handleSessionAdded(summary(S1))
+    const pull = manager.refreshList()
+    let disposing: Promise<void> | undefined
+    try {
+      const published = manager.getListSnapshot()
+      let settled = false
+      disposing = manager.dispose().finally(() => { settled = true })
+      expect(signal?.aborted).toBe(true)
+
+      // Drain disposal microtasks while the RPC remains unsettled.
+      await new Promise<void>((resolve) => { setImmediate(resolve) })
+      expect(settled).toBe(false)
+      response.reject(new RemoteError('gateway/cancelled', 'disposed', {}))
+      await pull
+      await disposing
+
+      expect(manager.getListSnapshot()).toBe(published)
+      expect(remote.session.list).toHaveBeenCalledOnce()
+    } finally {
+      response.resolve(ok({ items: [] }))
+      await Promise.all([pull, disposing])
+      await manager.dispose()
+    }
+  })
+
   it.for([false, true])('preserves a rejected Remote projection failure with prior values %s', async (warm, { mock, remote }) => {
     const manager = makeManager(mock, remote)
     const failure = new RemoteError('gateway/internal', 'projection unavailable', {})
@@ -1441,6 +1474,53 @@ describe('remaining branches', () => {
 })
 
 describe('connected generation', () => {
+  it('aborts a superseded list without clearing published rows or polluting its replacement', async ({ mock, remote }) => {
+    const oldList = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    const newList = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    let oldSignal: AbortSignal | undefined
+    let newSignal: AbortSignal | undefined
+    remote.session.list
+      .mockResolvedValueOnce(ok({ items: [summary(S1)] }))
+      .mockImplementationOnce((_request, signal) => {
+        oldSignal = signal
+        return oldList.promise
+      })
+      .mockImplementationOnce((_request, signal) => {
+        newSignal = signal
+        return newList.promise
+      })
+    const manager = makeManager(mock, remote)
+    await manager.refreshList()
+    const oldPull = manager.refreshList()
+    let newPull: Promise<void> | undefined
+    try {
+      manager.handleConnected()
+      newPull = manager.refreshList()
+
+      expect(remote.session.list).toHaveBeenCalledTimes(3)
+      expect(remote.session.list.mock.calls[1]).toEqual([{}, oldSignal])
+      expect(oldSignal?.aborted).toBe(true)
+      expect(newSignal?.aborted).toBe(false)
+      expect(manager.getListSnapshot()).toMatchObject({ state: 'loading', error: null })
+      expect(manager.getListSnapshot().items.map(item => item.sessionId)).toEqual([S1])
+
+      oldList.reject(new RemoteError('gateway/cancelled', 'superseded', {}))
+      await oldPull
+      expect(manager.getListSnapshot()).toMatchObject({ state: 'loading', error: null })
+      expect(manager.getListSnapshot().items.map(item => item.sessionId)).toEqual([S1])
+
+      newList.resolve(ok({ items: [summary(S1, { updatedAt: 200 })] }))
+      await newPull
+      expect(manager.getListSnapshot()).toMatchObject({ state: 'idle', error: null })
+      expect(manager.getListSnapshot().items[0]).toMatchObject({ sessionId: S1, updatedAt: 200 })
+    } finally {
+      oldList.resolve(ok({ items: [] }))
+      newList.resolve(ok({ items: [] }))
+      await Promise.all([oldPull, newPull])
+      await manager.dispose()
+    }
+  })
+
   it('does not prune running observations from a superseded empty list response', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     onTestFinished(() => manager.dispose())

@@ -8,6 +8,7 @@ describe('connection recovery configuration', () => {
       backoffBaseMs: 500,
       backoffFactor: 2,
       backoffMaxMs: 10_000,
+      dialTimeoutMs: 5_000,
       generationReadyWarnMs: 3_000,
       generationReadyTimeoutMs: 15_000,
     })
@@ -19,6 +20,8 @@ describe('connection recovery configuration', () => {
     { backoffFactor: Infinity },
     { backoffFactor: NaN },
     { backoffMaxMs: -1 },
+    { dialTimeoutMs: -1 },
+    { dialTimeoutMs: 2_147_483_648 },
     { generationReadyWarnMs: NaN },
     { generationReadyTimeoutMs: 2_147_483_648 },
     { generationReadyTimeoutMs: '15000' },
@@ -28,5 +31,9 @@ describe('connection recovery configuration', () => {
 
   it('preserves a finite fractional growth factor', () => {
     expect(resolveConnectionConfig({ backoffFactor: 1.5 }).backoffFactor).toBe(1.5)
+  })
+
+  it('allows the physical dial deadline to be disabled explicitly', () => {
+    expect(resolveConnectionConfig({ dialTimeoutMs: 0 }).dialTimeoutMs).toBe(0)
   })
 })

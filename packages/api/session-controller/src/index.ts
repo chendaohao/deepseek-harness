@@ -363,11 +363,12 @@ export class SessionController extends TypertRemoteService {
 
   /**
    * Describe every currently routable model for Host-generation selectors.
+   * @param signal - cancellation for the catalog read.
    * @returns provider-grouped models, the deployment default, and isolated provider failures.
    */
   @Remote('modelCatalog')
-  modelCatalog(): Promise<ModelCatalog> {
-    return buildModelCatalog(this.ctx)
+  modelCatalog(signal: AbortSignal): Promise<ModelCatalog> {
+    return buildModelCatalog(this.ctx, undefined, signal)
   }
 
   /**

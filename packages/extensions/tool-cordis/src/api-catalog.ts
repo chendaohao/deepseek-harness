@@ -3006,9 +3006,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'after saving the first available model or retaining the existing default.',
       },
       {
-        signature: '@Remote(\'modelCatalog\') modelCatalog(): Promise<ModelCatalog>',
+        signature: '@Remote(\'modelCatalog\') modelCatalog(signal: AbortSignal): Promise<ModelCatalog>',
         description: 'Describe every currently routable model for Host-generation selectors.',
-        parameters: [],
+        parameters: [{ name: 'signal', description: 'cancellation for the catalog read.' }],
         returns: 'provider-grouped models, the deployment default, and isolated provider failures.',
       },
       {

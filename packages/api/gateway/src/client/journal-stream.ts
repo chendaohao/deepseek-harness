@@ -148,7 +148,7 @@ export abstract class RemoteJournalStream<
   ) {
     this.stream = remote.$stream<RemoteJournalFrame<Entry, Cursor, Page, Notification>>({
       name: options.name,
-      open: signal => this.follow(this.initialRequest, signal),
+      open: signal => this.observeOpening(this.follow(this.initialRequest, signal), signal),
       ended: accepted => accepted
         ? new RemoteStreamCarrierError(`${options.name} ended without a terminal result`)
         : protocolViolation(
@@ -158,6 +158,32 @@ export abstract class RemoteJournalStream<
         ? {}
         : { carrierFailed: options.carrierFailed }),
     })
+  }
+
+  /** Report when one physical generation publishes its opening page, or fails before that point. */
+  private async * observeOpening(
+    source: AsyncIterable<RemoteJournalFrame<Entry, Cursor, Page, Notification>>,
+    signal: AbortSignal,
+  ): AsyncGenerator<RemoteJournalFrame<Entry, Cursor, Page, Notification>, void, undefined> {
+    const startedAt = performance.now()
+    const continued = this.hasResumeCursor
+    let settled = false
+    const report = (outcome: 'ok' | 'error' | 'cancelled'): void => {
+      if (settled) return
+      settled = true
+      const durationMs = Math.round(performance.now() - startedAt)
+      console.info(`[recovery-timing] phase=history-continuation stream=${this.options.name} outcome=${outcome} continued=${String(continued)} durationMs=${String(durationMs)}`)
+    }
+    try {
+      for await (const frame of source) {
+        if (frame.type === 'opened') report('ok')
+        yield frame
+      }
+      report(signal.aborted ? 'cancelled' : 'error')
+    } catch (error) {
+      report(signal.aborted ? 'cancelled' : 'error')
+      throw error
+    }
   }
 
   /**
