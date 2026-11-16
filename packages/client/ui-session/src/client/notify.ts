@@ -9,7 +9,9 @@
  */
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionStatusSnapshot } from './index.ts'
+/** The status facts the notifier reads; structurally the ui-session-status table. */
+type NotifierStatus = { readonly running: boolean | undefined; readonly completionUnread: boolean }
+type NotifierStatusSnapshot = ReadonlyMap<SessionId, NotifierStatus>
 
 /** Document visibility and notification permission, browser-shaped for tests. */
 export interface NotifyEnvironment {
@@ -54,7 +56,7 @@ export function browserNotifyEnvironment(): NotifyEnvironment | undefined {
 /** Inputs of {@link installCompletionNotifier}. */
 export interface CompletionNotifierInputs {
   /** Session UI status source (running / pending / completionUnread per Session). */
-  readonly status: ObservableSnapshot<SessionStatusSnapshot>
+  readonly status: ObservableSnapshot<NotifierStatusSnapshot>
   /** Display title lookup for one Session. */
   readonly displayTitle: (sessionId: SessionId) => string
   /** Open one Session in the main view. */

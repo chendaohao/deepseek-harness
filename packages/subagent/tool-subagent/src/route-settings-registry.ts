@@ -1,6 +1,6 @@
 /** Host-side registry that shares one route-settings owner per settings namespace. */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import type { SettingsWriteGuardRegistration } from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -97,7 +97,7 @@ export class SubagentRouteSettingsRegistry extends Service {
       // effect ties it to this registry service's own fiber, so disposing the
       // registry removes every listener it installed and a re-mount starts
       // from a fresh set instead of accumulating them.
-      const root = this.ctx.root
+      const root = this.ctx[Context.root]
       if (!this.listened.has(namespace)) {
         this.listened.add(namespace)
         this.ctx.effect(() => root.on('agent/status', ({ agent }) => {

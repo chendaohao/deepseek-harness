@@ -51,6 +51,8 @@ The sidebar and conversation-header toggles show the effective shortcut from the
 
 The top expand button hosts the optional, non-interactive `sidebar.toggle.badge` slot while collapsed. Its occupant supplies status and tooltip content without adding another action or changing the button's navigation behavior.
 
+The root-scoped `sidebar.session.action` HOC layer wraps the New Session row's content: an occupant receives the row's Tooltip and button as `children` and returns them, possibly wrapped, together with its own controls, so it decorates the row without adding a wrapper element. It receives only `wide`, and an occupant that adds nothing must return `children`. Expanded, the controls share the New Session row and the button takes the remaining width; in the rail they stack below its icon. The row renders only while New Session renders, and each occupant still checks its own access.
+
 Expanded content follows the frame's column width, including its transitions. During a live collapse, the content fades out at its frozen expanded width, the upper controls share one fade and leftward translation into the 56px rail, and the layout's column slide ends the motion. A page that starts collapsed renders the rail statically, and reduced-motion mode disables both transitions. The bottom-pinned `sidebar.settings` control shares the fade timing but has no horizontal translation.
 
 The expanded column closes on one foot line: the Settings control leads it and the optional `sidebar.footer.action` entries sit at its right end. A foot child that is neither — a plugin's glance card inserted beside the seats — keeps a full-width row above them. The rail keeps the stacked foot, so its actions stay inside the icon column.
@@ -127,7 +129,6 @@ These limits define what the shell owns versus what its occupants own; they are 
 
 - **Session state-dot rendering is owned by ui-workspace** — no done/error notification sources are available to this shell.
 - **Workspace browser behavior is composition-owned** — grouping, ordering, search, and row state belong to ui-workspace, not this shell.
-- **"New task completed" unread marking is local viewing state** — completion-time > last-seen never reaches the host.
 - **Copying the local-build version is mouse-only** — keyboard activation of the brand starts a session.
 
 <a id="dev-note"></a>

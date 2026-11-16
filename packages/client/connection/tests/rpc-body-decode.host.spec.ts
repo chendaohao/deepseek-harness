@@ -8,7 +8,8 @@ import { describe, expect, it } from 'vitest'
 import type { ClientRequest } from '../src/rpc.ts'
 import { RpcId } from '../src/rpc.ts'
 import { HostConnectionService } from '../src/rpc-host.ts'
-import { BrowserAuth } from '../src/browser-auth.ts'
+import { ConnectionAuthentication } from '../src/authentication.ts'
+import type { AuthenticationProvider } from '../src/rpc.ts'
 import { Context } from '@deepseek-ai/cordis'
 
 /** Cordis severity order is error/info/warn/debug, and an exporter drops every
@@ -16,15 +17,12 @@ import { Context } from '@deepseek-ai/cordis'
 const ADMIT_EVERY_LEVEL = 3
 
 /**
- * The only BrowserAuth behaviour this suite exercises: every request is
- * admitted. `authenticate` is the sole member the RPC bridge reaches.
- * @returns the admission stub, cast through the class the service declares.
+ * The only credential behaviour this suite exercises: every request is
+ * admitted. `authenticate` is the sole member the bridge reaches.
+ * @returns the admission provider registered before the service mounts.
  */
-function authStub(): BrowserAuth {
-  const stub: Pick<BrowserAuth, 'authenticate'> = {
-    authenticate: () => ({ authenticated: true }),
-  }
-  return stub as BrowserAuth
+function authStub(): AuthenticationProvider {
+  return { authenticate: () => ({ principal: { kind: 'owner' } } as never) }
 }
 
 async function mounted(): Promise<{
@@ -41,7 +39,10 @@ async function mounted(): Promise<{
     export: (message) => { messages.push(String(message.args[0])) },
   })
   const fiber = ctx.plugin((pluginCtx) => {
-    new HostConnectionService(pluginCtx, [], authStub())
+    // The registry is mounted by the service's own apply path; register before
+    // the service reads it so the stub provider wins the lookup order.
+    new ConnectionAuthentication(pluginCtx).register(authStub())
+    new HostConnectionService(pluginCtx, [])
   })
   await fiber.await()
   return {

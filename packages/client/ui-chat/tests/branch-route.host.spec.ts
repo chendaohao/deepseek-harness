@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
-import type { BrowserAuth } from '@deepseek-ai/dsh-client-connection/src/browser-auth.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { CHAT_BRANCH_PATH } from '../src/branch.ts'
@@ -57,7 +56,9 @@ async function fixture(subprocess?: object) {
     },
   } as never)
   // The constructor registers the `connection` service; the route plugin then injects it.
-  const connection = new HostConnectionService(ctx, [], {} as BrowserAuth)
+  // No credential verifier is registered: this suite drives the fetch handler
+  // directly and never crosses HTTP admission.
+  const connection = new HostConnectionService(ctx, [])
   const lifetime = ctx.plugin({
     inject: ['connection', 'sessions', 'subprocess'],
     apply: registerChatBranch,
