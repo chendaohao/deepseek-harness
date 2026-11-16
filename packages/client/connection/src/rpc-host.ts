@@ -164,6 +164,16 @@ export class HostConnectionService extends Service implements HostConnectionHand
     return new Peer(this.ctx, options)
   }
 
+  /**
+   * Add the deployment's browser-launch credential to an application URL.
+   * @param baseUrl - clean application URL whose authority and mount are preserved.
+   * @returns the tokenized login URL, or undefined when no provider mints one.
+   */
+  authenticatedUrl(baseUrl: string): string | undefined {
+    if (this.disposed) return undefined
+    return this.authenticationRegistry.authenticatedUrl(baseUrl)
+  }
+
   /** Check the deployment's request-source policy without credential verification. */
   private isTrustedRequest(request: ConnectionTrustRequest): boolean {
     const carrier = this.owner.get('webServer')

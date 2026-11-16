@@ -54,6 +54,25 @@ export class ConnectionAuthentication extends Service {
     }
     return { rejection: failed ? 503 : 401 }
   }
+
+  /**
+   * Ask each registered provider for a browser-launch URL.
+   * @param baseUrl - clean application URL whose authority and mount are preserved.
+   * @returns the first provider's tokenized URL, or undefined when none mints one.
+   */
+  authenticatedUrl(baseUrl: string): string | undefined {
+    if (this.disposed || this.owner.fiber.uid === null) return undefined
+    for (const entry of [...this.providers]) {
+      if (!this.providers.has(entry)) continue
+      try {
+        const url = entry.provider.authenticatedUrl?.(baseUrl)
+        if (url !== undefined) return url
+      } catch (error) {
+        this.owner.logger.warn('Connection authentication provider failed to build a login URL', error)
+      }
+    }
+    return undefined
+  }
 }
 
 declare module '@deepseek-ai/cordis' {

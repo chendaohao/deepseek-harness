@@ -92,9 +92,10 @@ interface IndexConnectionFence {
   /**
    * Application root URL carrying the process launch token.
    * @param baseUrl - canonical browser origin without credentials.
-   * @returns the root URL whose visit mints the browser-auth cookie.
+   * @returns the root URL whose visit mints the browser-auth cookie, or
+   *   undefined when no registered credential provider mints browser sessions.
    */
-  authenticatedUrl(baseUrl: string): string
+  authenticatedUrl(baseUrl: string): string | undefined
   /**
    * Apply the Host/Origin fence and browser authentication to one request.
    * @param request - the request's headers.
@@ -381,7 +382,17 @@ export class RemoteAccess extends Service {
   /** Desktop-only control plane backing the in-GUI remote panel; tunnel traffic is refused. */
   private registerControlPlane(): void {
     this.ctx.effect(
-      () => this.ctx.webServer.register({ kind: 'prefix', path: '/remote', handler: this.handleControl.bind(this) }),
+      // `anonymous` keeps the WebServer's Host/Origin fence (the Connection
+      // plugin still denies an untrusted authority for an anonymous route) and
+      // leaves credential verification to {@link handleControl}. The route must
+      // answer 403 to tunnel traffic before any credential question, and the
+      // WebServer's own `required` check would answer 401 first.
+      () => this.ctx.webServer.register({
+        kind: 'prefix',
+        path: '/remote',
+        auth: 'anonymous',
+        handler: this.handleControl.bind(this),
+      }),
       'remote-access: control plane',
     )
   }

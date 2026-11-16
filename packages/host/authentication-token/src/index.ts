@@ -39,6 +39,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const id = auth.authenticateApi(request, secure)
       return id === undefined ? undefined : apiPeers.get(id)
     },
+    // This provider mints the browser session, so it owns the launch-token URL
+    // every other surface (remote pairing, printed entry URLs) redirects to.
+    authenticatedUrl(baseUrl) {
+      return auth.authenticatedUrl(baseUrl)
+    },
   })
   ctx.inject(['webServer'], (webCtx) => {
     let active = true

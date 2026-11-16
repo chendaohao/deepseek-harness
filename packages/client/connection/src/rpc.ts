@@ -148,6 +148,14 @@ export interface AuthenticationProvider {
    * @returns a provider-owned Peer, or undefined to try the next provider.
    */
   authenticate(request: ConnectionTrustRequest): PeerScope | undefined
+  /**
+   * Add this provider's browser-launch credential to an application URL.
+   * Providers that mint a browser session implement this; the first one to
+   * return a value answers for the deployment.
+   * @param baseUrl - clean application URL whose authority and mount are preserved.
+   * @returns the tokenized login URL, or undefined when this provider has none.
+   */
+  authenticatedUrl?(baseUrl: string): string | undefined
 }
 
 /** Outcome of admitting one request: the Peer it speaks for, or the status refusing it. */
@@ -284,7 +292,13 @@ export interface HostConnectionHandle {
    */
   createPeer(options: { readonly principal: Principal; readonly interactions?: 'answer' | 'none' }): PeerScope
 
-
+  /**
+   * Add the current process launch token to an ordinary Web application URL.
+   * @param baseUrl - clean application URL whose authority and mount are preserved.
+   * @returns tokenized URL for initial login, or `undefined` when no registered
+   *   credential provider mints browser sessions.
+   */
+  authenticatedUrl(baseUrl: string): string | undefined
 }
 
 /** Transport-independent Fetch handler used by HTTP and worker carriers. */

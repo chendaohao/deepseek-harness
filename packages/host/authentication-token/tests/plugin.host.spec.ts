@@ -40,6 +40,7 @@ async function mounted(secure = false, before?: (ctx: Context) => void) {
     createSharedFetchHandler() { throw new Error('Fetch dispatch is outside this fixture') },
     admit() { throw new Error('Combined admission is outside this fixture') },
     requestRejection() { throw new Error('Route fencing is outside this fixture') },
+    authenticatedUrl() { throw new Error('Login URLs are outside this fixture') },
     createPeer,
   }
   ctx.provide('credentials', new RecordCredentials())
