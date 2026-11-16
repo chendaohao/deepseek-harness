@@ -1,6 +1,6 @@
 /**
  * Client-side payload vocabulary of the remote-access control plane. These
- * structural types mirror the host's `DeviceRecord` and `RemoteTunnelState`
+ * structural types mirror the host's `DeviceView` and `RemoteControlState`
  * declarations; the browser face declares them locally so `ctx.remote.$on`
  * listeners type-check without pulling host-only modules into the client
  * bundle (the wire values are already validated by the host).
@@ -17,20 +17,33 @@ export interface RemoteDeviceRecord {
   expiresAt: number
 }
 
-/** Terminal or reporting facts about one tunnel session, discriminated by status. */
-export type RemoteTunnelState =
-  | { status: 'open'; url: string }
-  | { status: 'ended' }
-  | { status: 'failed'; message: string }
+/** Lifecycle phase of the host's tunnel ownership. */
+export type RemotePhase = 'disabled' | 'starting' | 'open' | 'retrying' | 'failed' | 'stopped'
 
 /** `GET /remote/state` payload. */
 export interface RemoteStateResponse {
+  phase: RemotePhase
   tunnelUrl: string | null
-  tunnelStatus: 'open' | 'down'
+  attempt: number
+  nextRetryAt: number | null
+  lastError: string | null
+  pairUrl: string | null
+  pairExpiresAt: number | null
   devices: RemoteDeviceRecord[]
 }
 
 /** `POST /remote/pair/issue` payload. */
 export interface RemotePairResponse {
   url: string
+  /** Epoch time this pairing URL stops working. */
+  expiresAt: number
+}
+
+/** The `remote/status` forwarded event: the phase facts without the pairing URL. */
+export interface RemoteStatusEvent {
+  phase: RemotePhase
+  tunnelUrl: string | null
+  attempt: number
+  nextRetryAt: number | null
+  lastError: string | null
 }

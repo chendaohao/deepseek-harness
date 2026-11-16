@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-11-16-remote-control-plane-ownership.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-11-16-remote-control-plane-ownership.md
+/agent-note-the-remote-control-plane-carries-the-browser-fence-and-stop-means-stopped:
+  en: cd587f9eba720e84
+  zh: 0745f0ff1074575b
+/agent-note-the-remote-control-plane-carries-the-browser-fence-and-stop-means-stopped/problem:
+  en: 94e89701c6f0c419
+  zh: ed6a049410f822be
+/agent-note-the-remote-control-plane-carries-the-browser-fence-and-stop-means-stopped/decision:
+  en: 79df7eeac1d785d7
+  zh: de6b3a2d89f25f64
+/agent-note-the-remote-control-plane-carries-the-browser-fence-and-stop-means-stopped/alternatives-considered:
+  en: 3568ea969b2baa5b
+  zh: 1abbc34f1864bbfa
+/agent-note-the-remote-control-plane-carries-the-browser-fence-and-stop-means-stopped/consequences:
+  en: fa8b12f1f1cb1808
+  zh: 960cb2cf5f09564d

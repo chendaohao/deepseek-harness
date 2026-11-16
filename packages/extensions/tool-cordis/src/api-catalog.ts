@@ -5621,6 +5621,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'devices', description: 'the live roster view after the change, each record carrying its window expiry.' }],
   },
   {
+    name: 'remote/status',
+    mode: 'emit',
+    signature: '\'remote/status\'(status: RemoteStatusBroadcast): void',
+    summary: 'The tunnel phase changed: started, opened, began retrying, failed, or was stopped.',
+    description: 'The tunnel phase changed: started, opened, began retrying, failed, or was stopped.',
+    parameters: [{ name: 'status', description: 'the phase facts; the pairing URL stays off the bus.' }],
+  },
+  {
     name: 'schedule/changed',
     mode: 'emit',
     signature: '\'schedule/changed\'(): void',
@@ -8653,6 +8661,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RemoteAccessRole<K extends RemoteAccessResourceKind> {\n    readonly name: string;\n    readonly resource: K;\n    readonly actions: readonly RemoteAccessAction[];\n}',
   },
   {
+    name: 'RemoteControlState',
+    declaration: 'export interface RemoteControlState {\n    phase: RemotePhase;\n    tunnelUrl: string | null;\n    attempt: number;\n    nextRetryAt: number | null;\n    lastError: string | null;\n    pairUrl: string | null;\n    pairExpiresAt: number | null;\n    devices: DeviceView[];\n}',
+  },
+  {
     name: 'RemoteError',
     declaration: 'export class RemoteError<Code extends RemoteErrorCode = RemoteErrorCode> extends Error {\n    readonly isDSHRemoteError: true;\n    constructor(readonly code: Code, message: string, readonly details: RemoteErrorDetailsMap[Code], options?: ErrorOptions);\n}',
   },
@@ -8673,12 +8685,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RemoteEventHostInfo {\n    readonly home: string;\n}',
   },
   {
+    name: 'RemoteStatusBroadcast',
+    declaration: 'export type RemoteStatusBroadcast = Pick<RemoteControlState, \'phase\' | \'tunnelUrl\' | \'attempt\' | \'nextRetryAt\' | \'lastError\'>;',
+  },
+  {
     name: 'RemoteStream',
     declaration: 'export type RemoteStream<Out, In = never> = AsyncIterable<Out> & {\n    readonly [STREAM_UPLINK]?: In;\n};',
   },
   {
     name: 'RemoteTunnelSession',
     declaration: 'export interface RemoteTunnelSession {\n    readonly url: string;\n    close(): Promise<void>;\n}',
+  },
+  {
+    name: 'RemoteTunnelState',
+    declaration: 'export type RemoteTunnelState = {\n    status: \'open\';\n    url: string;\n} | {\n    status: \'ended\';\n} | {\n    status: \'failed\';\n    message: string;\n};',
   },
   {
     name: 'RemoteUplinkWindow',

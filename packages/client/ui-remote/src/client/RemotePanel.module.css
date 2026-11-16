@@ -47,6 +47,20 @@
   line-height: 20px;
 }
 
+.errorDetail {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.hint {
+  margin: 0;
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+  line-height: 18px;
+}
+
 .qrSection,
 .devicesSection {
   display: flex;
@@ -132,6 +146,7 @@
 .deviceRow {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 8px 12px;
   border: 0.5px solid var(--dsw-alias-border-l2);
@@ -140,7 +155,7 @@
 }
 
 .deviceName {
-  flex: 1;
+  flex: 1 1 8em;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

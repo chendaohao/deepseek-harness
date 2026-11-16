@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/remote-access.md
 /remote-access:
-  en: 3696c59138ac2f26
-  zh: ea0aa518d004a1e5
+  en: 2a3a2477b3153f61
+  zh: d5340b0c1095ff34
 /remote-access/session-state:
   en: 4f97c3472975ec61
   zh: da12473d17452a28

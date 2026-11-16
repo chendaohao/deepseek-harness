@@ -2,7 +2,7 @@
 
 English | [中文](remote-access.zh.md)
 
-The remote-access capability: a public HTTPS tunnel into the local Web GUI with phone pairing and revocable device sessions. [`dsh-remote-tunnel`](../../packages/remote/remote-tunnel) provides `ctx.remoteTunnel`, a Service that spawns a pinned, SHA-256-verified cloudflared release and resolves one `RemoteTunnelSession` per open call — the session's public URL plus idempotent teardown — while sessions report `remote-tunnel/state` facts. [`dsh-remote-access`](../../packages/remote/remote-access) consumes the tunnel and the host webserver port: the pairing secret, the revocable device registry, the loopback-only reverse proxy with its pairing gate and device-scoped cookie, the terminal URL + QR surface, and a desktop-only `/remote/*` control plane (`remote/devices/change` events ride the allowlist bridge). [`dsh-client-ui-remote`](../../packages/client/ui-remote) owns the client surface: the in-GUI remote panel. It is not part of the agent loop; local and LAN behavior is unchanged while the capability stays disabled.
+The remote-access capability: a public HTTPS tunnel into the local Web GUI with phone pairing and revocable device sessions. [`dsh-remote-tunnel`](../../packages/remote/remote-tunnel) provides `ctx.remoteTunnel`, a Service that spawns a pinned, SHA-256-verified cloudflared release and resolves one `RemoteTunnelSession` per open call — the session's public URL plus idempotent teardown — while sessions report `remote-tunnel/state` facts. [`dsh-remote-access`](../../packages/remote/remote-access) consumes the tunnel and the host webserver port: the pairing secret, the revocable device registry, the loopback-only reverse proxy with its pairing gate and device-scoped cookie, the terminal URL + QR surface, and a desktop-only `/remote/*` control plane that answers only the Connection fence's owner principal (`remote/devices/change` and `remote/status` events ride the allowlist bridge; the pairing URL stays on the HTTP control plane so a paired device cannot mint one). [`dsh-client-ui-remote`](../../packages/client/ui-remote) owns the client surface: the in-GUI remote panel. It is not part of the agent loop; local and LAN behavior is unchanged while the capability stays disabled.
 
 Source: [`packages/remote/remote-tunnel/src/index.ts`](../../packages/remote/remote-tunnel/src/index.ts) and [`packages/remote/remote-access/src/index.ts`](../../packages/remote/remote-access/src/index.ts)
 
@@ -74,6 +74,23 @@ The device roster changed: a device paired, was revoked, or its liveness advance
  * @param devices - the live roster view after the change, each record carrying its window expiry.
  */
 'remote/devices/change'(devices: DeviceView[]): void
+```
+
+Source: [`packages/remote/remote-access/src/types.ts`](../../packages/remote/remote-access/src/types.ts)
+
+<a id="remotestatus--emit"></a>
+
+#### `remote/status` — emit
+
+The tunnel phase changed: started, opened, began retrying, failed, or was stopped.
+
+```ts cordis-catalog
+/**
+ * The tunnel phase changed: started, opened, began retrying, failed, or was stopped.
+ * @mode emit
+ * @param status - the phase facts; the pairing URL stays off the bus.
+ */
+'remote/status'(status: RemoteStatusBroadcast): void
 ```
 
 Source: [`packages/remote/remote-access/src/types.ts`](../../packages/remote/remote-access/src/types.ts)

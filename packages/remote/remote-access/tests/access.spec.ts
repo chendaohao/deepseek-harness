@@ -21,13 +21,25 @@ function fakeTunnel() {
   const opens: number[] = []
   const sessions: FakeSession[] = []
   let url = 'https://fake-slug.trycloudflare.com'
+  /** Messages the next opens reject with; each also reports the provider's `failed` state first. */
+  const failures: string[] = []
   return {
     open: vi.fn(async (port: number) => {
       opens.push(port)
+      const failure = failures.shift()
+      if (failure !== undefined) {
+        // The shipped provider emits the terminal `failed` state and then
+        // rejects with the same message, so a consumer that counts both spends
+        // two budget units per attempt.
+        context!.emit('remote-tunnel/state', { status: 'failed', message: failure })
+        throw new Error(failure)
+      }
       const session: FakeSession = { url, close: vi.fn(async () => {}) }
       sessions.push(session)
       return session
     }),
+    /** Make the next open fail the way the shipped provider does. */
+    failNext(message: string): void { failures.push(message) },
     setUrl(value: string): void { url = value },
     get sessionList(): FakeSession[] { return sessions },
     get openPorts(): number[] { return opens },
@@ -56,6 +68,9 @@ let logSpy: MockInstance<typeof console.log>
 let shellEnvRegister: ReturnType<typeof vi.fn<(contributor: unknown) => () => void>>
 let unprovideWebServer: () => void
 let fakeWebServer: FakeWebServer
+/** Verdict the fake Connection fence returns for the next control-plane request. */
+let connectionAdmission: { peer: { principal: { kind: string } } } | { rejection: 401 | 403 }
+let unprovideConnection: () => void
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'dsh-remote-access-'))
@@ -75,14 +90,21 @@ beforeEach(async () => {
   context.provide('remoteTunnel', tunnel)
   shellEnvRegister = vi.fn<(contributor: unknown) => () => void>(() => () => {})
   context.provide('shellEnv', { register: shellEnvRegister })
-  // The pair bridge injects the connection face for the fence-login redirect.
-  context.provide('connection', { authenticatedUrl: (baseUrl: string) => baseUrl + '/?token=fake-launch-token' })
+  // The pair bridge injects the connection face for the fence-login redirect,
+  // and the control plane admits through the same Host/Origin fence. The stub
+  // admits as the owner principal; negative tests swap `connectionAdmission`.
+  connectionAdmission = { peer: { principal: { kind: 'owner' } } }
+  unprovideConnection = context.provide('connection', {
+    authenticatedUrl: (baseUrl: string) => baseUrl + '/?token=fake-launch-token',
+    admit: () => connectionAdmission,
+  })
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
 })
 
 afterEach(async () => {
   internals.restartMax = saved.restartMax
   internals.restartBackoffBaseMs = saved.restartBackoffBaseMs
+  internals.stableWindowMs = saved.stableWindowMs
   delete process.env.DSH_HOME
   vi.restoreAllMocks()
   await context?.fiber.dispose()
@@ -140,12 +162,19 @@ function controlRoute(): ControlRoute {
 }
 
 describe('disabled', () => {
-  it('registers nothing and starts nothing', async () => {
+  it('starts nothing but still answers the panel with the disabled phase', async () => {
     await boot({ enabled: false })
     expect(tunnel.open).not.toHaveBeenCalled()
     expect(logSpy).not.toHaveBeenCalled()
     expect(shellEnvRegister).not.toHaveBeenCalled()
-    expect(fakeWebServer.register).not.toHaveBeenCalled()
+    // The control plane is mounted regardless: the settings page reads it to
+    // explain that this deployment has no remote access, instead of failing.
+    const state = await controlRequest('GET', '/remote/state')
+    expect(state.status()).toBe(200)
+    expect(JSON.parse(state.body())).toMatchObject({ phase: 'disabled', tunnelUrl: null, devices: [] })
+    // Nothing can pair while the deployment has no tunnel.
+    const pair = await controlRequest('POST', '/remote/pair/issue')
+    expect(pair.status()).toBe(503)
   })
 })
 
@@ -177,71 +206,6 @@ describe('enabled', () => {
     // DSH_REMOTE_URL resolves to the live session URL.
     const contributor = shellEnvRegister.mock.calls[0]?.[0] as { resolve: (execution: unknown) => Record<string, string> }
     expect(contributor.resolve({})).toEqual({ DSH_REMOTE_URL: 'https://fake-slug.trycloudflare.com' })
-  })
-
-  it('revokes a device through the desktop-only control plane', async () => {
-    await boot()
-    const proxyPort = tunnel.openPorts[0]!
-    const route = controlRoute()
-    expect(route.path).toBe('/remote')
-    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
-    expect(paired.status).toBe(302)
-    const cookie = String(paired.headers['set-cookie']).split(';')[0]!
-    const deviceId = cookie.split('=')[1]!.split('.')[1]!
-    const withCookie = await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })
-    expect(withCookie.status).toBe(200)
-    // Desktop-side revoke (no x-dsh-proxied marker) removes the device; the
-    // action suffix is the contract the shipped panel posts.
-    const revokeRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({ url: '/remote/devices/' + deviceId + '/revoke', method: 'POST', headers: {} } as never, revokeRes as never)
-    expect(revokeRes.writeHead).toHaveBeenCalledWith(200, expect.anything())
-    const denied = await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })
-    expect(denied.status).toBe(401)
-    // A tunnel-shaped (marked) request to the control plane is refused outright.
-    const proxiedRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({ url: '/remote/state', method: 'GET', headers: { 'x-dsh-proxied': '1' } } as never, proxiedRes as never)
-    expect(proxiedRes.writeHead).toHaveBeenCalledWith(403, expect.anything())
-  })
-
-  it('renames a device through the desktop-only control plane', async () => {
-    await boot()
-    const proxyPort = tunnel.openPorts[0]!
-    const route = controlRoute()
-    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
-    expect(paired.status).toBe(302)
-    const cookie = String(paired.headers['set-cookie']).split(';')[0]!
-    const deviceId = cookie.split('=')[1]!.split('.')[1]!
-    // Desktop-side rename (no x-dsh-proxied marker) updates the label; the
-    // new label rides the `name` query param.
-    const renameRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({
-      url: '/remote/devices/' + deviceId + '/rename?name=' + encodeURIComponent('我的iPhone'),
-      method: 'POST',
-      headers: {},
-    } as never, renameRes as never)
-    expect(renameRes.writeHead).toHaveBeenCalledWith(200, expect.anything())
-    // The roster snapshot now carries the renamed label.
-    const stateRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({ url: '/remote/state', method: 'GET', headers: {} } as never, stateRes as never)
-    const stateBody = stateRes.end.mock.calls[0]?.[0] as string
-    expect(JSON.parse(stateBody)).toMatchObject({ devices: [{ deviceId, name: '我的iPhone' }] })
-    // The renamed device keeps its cookie authority.
-    const stillPaired = await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })
-    expect(stillPaired.status).toBe(200)
-  })
-
-  it('refuses an empty or oversized rename label and an unknown device', async () => {
-    await boot()
-    const route = controlRoute()
-    const emptyRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({ url: '/remote/devices/x/rename?name=', method: 'POST', headers: {} } as never, emptyRes as never)
-    expect(emptyRes.writeHead).toHaveBeenCalledWith(400, expect.anything())
-    const longRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({ url: '/remote/devices/x/rename?name=' + 'a'.repeat(41), method: 'POST', headers: {} } as never, longRes as never)
-    expect(longRes.writeHead).toHaveBeenCalledWith(400, expect.anything())
-    const unknownRes = { writeHead: vi.fn(), end: vi.fn() }
-    route.handler({ url: '/remote/devices/unknown/rename?name=x', method: 'POST', headers: {} } as never, unknownRes as never)
-    expect(unknownRes.writeHead).toHaveBeenCalledWith(404, expect.anything())
   })
 
   it('restarts the tunnel after an unexpected exit and reprints the URL', async () => {
@@ -346,94 +310,335 @@ describe('enabled', () => {
   })
 })
 
-describe('control plane surface', () => {
-  /** A recording ServerResponse stand-in for direct route invocation. */
-  function fakeResponse(): {
-    writeHead: ReturnType<typeof vi.fn>
-    end: ReturnType<typeof vi.fn>
-    status(): number | undefined
-    body(): string
-  } {
-    const writeHead = vi.fn()
-    const end = vi.fn()
-    return {
-      writeHead,
-      end,
-      status: () => writeHead.mock.calls[0]?.[0] as number | undefined,
-      body: () => end.mock.calls[0]?.[0] as string,
+/**
+ * Drive one control-plane request through the registered route and report its
+ * status plus decoded body. Headers default to a desktop-shaped request; the
+ * fence itself is stubbed through `connectionAdmission`.
+ */
+async function controlRequest(
+  method: string,
+  url: string,
+  headers: Record<string, string> = {},
+): Promise<{ status(): number | undefined; body(): string }> {
+  const route = controlRoute()
+  const writeHead = vi.fn()
+  let status: number | undefined
+  let body = ''
+  // Handlers that persist before answering settle well after one tick, so the
+  // response itself is the completion signal.
+  const answered = new Promise<void>((resolve) => {
+    const end = (...args: unknown[]): void => {
+      body = (args[0] as string | undefined) ?? ''
+      resolve()
     }
-  }
+    const head = (code: number, ...rest: unknown[]): void => {
+      writeHead(code, ...rest)
+      status = code
+    }
+    route.handler({ url, method, headers } as never, { writeHead: head, end } as never)
+  })
+  await Promise.race([answered, new Promise(resolve => setTimeout(resolve, 2_000))])
+  return { status: () => status, body: () => body }
+}
+
+describe('control plane surface', () => {
+  it('refuses tunnel traffic before any other check', async () => {
+    await boot()
+    const proxied = await controlRequest('GET', '/remote/state', { 'x-dsh-proxied': '1' })
+    expect(proxied.status()).toBe(403)
+    expect(proxied.body()).toBe('forbidden')
+  })
+
+  it('refuses every request when the Connection fence disappears', async () => {
+    // The fence row reloading away leaves this plane serving without an
+    // authentication decision; it must refuse rather than trust the bind.
+    await boot()
+    unprovideConnection()
+    const state = await controlRequest('GET', '/remote/state')
+    expect(state.status()).toBe(403)
+    expect(state.body()).toContain('requires the Connection service')
+    // Nothing on the plane answers without that fence, pairing included.
+    const pair = await controlRequest('POST', '/remote/pair/issue')
+    expect(pair.status()).toBe(403)
+  })
+
+  it('rejects a request the browser fence refuses', async () => {
+    await boot()
+    connectionAdmission = { rejection: 401 }
+    const unauthorized = await controlRequest('GET', '/remote/state')
+    expect(unauthorized.status()).toBe(401)
+    expect(unauthorized.body()).toBe('unauthorized')
+    connectionAdmission = { rejection: 403 }
+    const forbidden = await controlRequest('POST', '/remote/stop')
+    expect(forbidden.status()).toBe(403)
+    expect(forbidden.body()).toBe('forbidden')
+    // The refused stop did not revoke anything.
+    connectionAdmission = { peer: { principal: { kind: 'owner' } } }
+    const state = await controlRequest('GET', '/remote/state')
+    expect(state.status()).toBe(200)
+  })
+
+  it('rejects a non-owner principal', async () => {
+    await boot()
+    connectionAdmission = { peer: { principal: { kind: 'guest' } } }
+    const state = await controlRequest('GET', '/remote/state')
+    expect(state.status()).toBe(403)
+    const stop = await controlRequest('POST', '/remote/stop')
+    expect(stop.status()).toBe(403)
+  })
 
   it('lists the roster and issues a one-time pair link for the open tunnel', async () => {
     await boot()
-    const route = controlRoute()
     const proxyPort = tunnel.openPorts[0]!
     await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
 
-    const listRes = fakeResponse()
-    route.handler({ url: '/remote/devices', method: 'GET', headers: {} } as never, listRes as never)
+    const listRes = await controlRequest('GET', '/remote/devices')
     expect(listRes.status()).toBe(200)
     expect(JSON.parse(listRes.body())).toMatchObject({ devices: [{ name: 'mobile' }] })
 
-    const pairRes = fakeResponse()
-    route.handler({ url: '/remote/pair/issue', method: 'POST', headers: {} } as never, pairRes as never)
+    const pairRes = await controlRequest('POST', '/remote/pair/issue')
     expect(pairRes.status()).toBe(200)
-    const url = (JSON.parse(pairRes.body()) as { url: string }).url
-    expect(url).toMatch(/^https:\/\/fake-slug\.trycloudflare\.com\/pair\/[A-Za-z0-9_-]{20,60}$/)
+    const payload = JSON.parse(pairRes.body()) as { url: string; expiresAt: number }
+    expect(payload.url).toMatch(/^https:\/\/fake-slug\.trycloudflare\.com\/pair\/[A-Za-z0-9_-]{20,60}$/)
+    expect(payload.expiresAt).toBeGreaterThan(Date.now())
     // The issued token pairs a second device through the proxy.
-    const issued = url.slice(url.indexOf('/pair/'))
+    const issued = payload.url.slice(payload.url.indexOf('/pair/'))
     const paired = await rawRequest(proxyPort, issued, { host: 'fake.tunnel.example' })
     expect(paired.status).toBe(302)
   })
 
-  it('stops every paired device from the control plane', async () => {
+  it('serves the whole control state with the pairing window', async () => {
+    await boot()
+    const state = await controlRequest('GET', '/remote/state')
+    expect(state.status()).toBe(200)
+    const body = JSON.parse(state.body()) as {
+      phase: string
+      tunnelUrl: string | null
+      pairUrl: string | null
+      pairExpiresAt: number | null
+      attempt: number
+      nextRetryAt: number | null
+      lastError: string | null
+    }
+    expect(body.phase).toBe('open')
+    expect(body.tunnelUrl).toBe('https://fake-slug.trycloudflare.com')
+    expect(body.pairUrl).toBe(lastPairUrl())
+    expect(body.pairExpiresAt).toBeGreaterThan(Date.now())
+    expect(body.attempt).toBe(0)
+    expect(body.nextRetryAt).toBeNull()
+    expect(body.lastError).toBeNull()
+  })
+
+  it('stops every paired device, closes the tunnel, and refuses pairing afterwards', async () => {
     await boot()
     const route = controlRoute()
     const proxyPort = tunnel.openPorts[0]!
     const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
     const cookie = String(paired.headers['set-cookie']).split(';')[0]!
     expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(200)
+    // A QR captured before the stop must not pair a device after it.
+    const capturedToken = pairToken()
 
-    const stopRes = fakeResponse()
-    route.handler({ url: '/remote/stop', method: 'POST', headers: {} } as never, stopRes as never)
+    const stopRes = await controlRequest('POST', '/remote/stop')
     expect(stopRes.status()).toBe(200)
     expect(stopRes.body()).toBe('{}')
+    expect(tunnel.sessionList[0]!.close).toHaveBeenCalled()
+    const state = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string; devices: unknown[] }
+    expect(state.phase).toBe('stopped')
+    expect(state.devices).toEqual([])
     expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(401)
+    const stalePair = await rawRequest(proxyPort, '/pair/' + capturedToken, { host: 'fake.tunnel.example' })
+    expect(stalePair.status).toBe(401)
+    // Pair issuance is unavailable while stopped.
+    expect((await controlRequest('POST', '/remote/pair/issue')).status()).toBe(503)
+    void route
   })
 
-  it('answers 404 for an unknown path, an unknown device action, and a missing url', async () => {
+  it('starts remote control again only on an explicit start request', async () => {
     await boot()
-    const route = controlRoute()
-    const unknown = fakeResponse()
-    route.handler({ url: '/remote/nope', method: 'GET', headers: {} } as never, unknown as never)
-    expect(unknown.status()).toBe(404)
-    const action = fakeResponse()
-    route.handler({ url: '/remote/devices/x/drop', method: 'POST', headers: {} } as never, action as never)
-    expect(action.status()).toBe(404)
+    await controlRequest('POST', '/remote/stop')
+    expect(tunnel.openPorts).toHaveLength(1)
+
+    const startRes = await controlRequest('POST', '/remote/start')
+    expect(startRes.status()).toBe(200)
+    await expect.poll(() => tunnel.openPorts.length, { timeout: 2_000 }).toBe(2)
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }, { timeout: 2_000 }).toBe('open')
+    // A fresh pairing link works again; starting is idempotent while open.
+    expect((await controlRequest('POST', '/remote/start')).status()).toBe(200)
+    expect(tunnel.openPorts).toHaveLength(2)
+  })
+
+  it('schedules a bounded retry and reports its deadline', async () => {
+    internals.restartMax = 2
+    internals.restartBackoffBaseMs = 60_000
+    // The shipped provider reports `failed` and then rejects: one attempt must
+    // spend exactly one budget unit, not two.
+    tunnel.failNext('cloudflared exited before reporting a URL')
+    await boot()
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }, { timeout: 2_000 }).toBe('retrying')
+    const retrying = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as {
+      attempt: number
+      nextRetryAt: number | null
+      lastError: string | null
+    }
+    expect(retrying.attempt).toBe(1)
+    expect(retrying.lastError).toBe('cloudflared exited before reporting a URL')
+    expect(retrying.nextRetryAt).toBeGreaterThan(Date.now())
+    // Nothing on the plane offers a QR while no tunnel is open.
+    expect((await controlRequest('POST', '/remote/pair/issue')).status()).toBe(503)
+  })
+
+  it('parks at failed when the budget is spent and opens again on demand', async () => {
+    internals.restartMax = 1
+    internals.restartBackoffBaseMs = 60_000
+    tunnel.failNext('still no URL')
+    await boot()
+    // The first (rejected) open produces no session, so the attempt count is
+    // the only observable progress.
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }, { timeout: 2_000 }).toBe('failed')
+    const failed = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as {
+      lastError: string | null
+      nextRetryAt: number | null
+      attempt: number
+    }
+    expect(failed.lastError).toBe('still no URL')
+    expect(failed.nextRetryAt).toBeNull()
+    expect(failed.attempt).toBe(1)
+
+    // A manual retry resets the counter and opens the tunnel.
+    expect((await controlRequest('POST', '/remote/retry')).status()).toBe(200)
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }, { timeout: 2_000 }).toBe('open')
+    // The boot attempt is one open and the manual retry the other.
+    expect(tunnel.openPorts).toHaveLength(2)
+  })
+
+  it('spends one budget unit on a session that dies inside the stability window', async () => {
+    // A tunnel that reports its URL and drops immediately must not reopen at
+    // full speed: a zero-delay retry loop would spawn a cloudflared child per
+    // iteration and mint a fresh pairing token each time.
+    internals.restartMax = 3
+    internals.restartBackoffBaseMs = 60_000
+    internals.stableWindowMs = 60_000
+    await boot()
+    tunnel.setUrl('https://replacement-slug.trycloudflare.com')
+    context!.emit('remote-tunnel/state', { status: 'ended' })
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string; attempt: number }
+      return body.phase === 'retrying' ? body.attempt : undefined
+    }, { timeout: 2_000 }).toBe(1)
+    // The backoff waited instead of reopening: only the boot attempt has run.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(tunnel.openPorts).toHaveLength(1)
+  })
+
+  it('gives up when a tunnel keeps dying inside the stability window', async () => {
+    internals.restartMax = 2
+    internals.restartBackoffBaseMs = 1
+    internals.stableWindowMs = 60_000
+    await boot()
+    const phase = async (): Promise<string> => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }
+    await expect.poll(phase, { timeout: 2_000 }).toBe('open')
+
+    // First instant death spends one unit and earns one reapened tunnel.
+    context!.emit('remote-tunnel/state', { status: 'ended' })
+    await expect.poll(() => tunnel.openPorts.length, { timeout: 2_000 }).toBe(2)
+    await expect.poll(phase, { timeout: 2_000 }).toBe('open')
+
+    // The second spends the budget: the loop parks instead of reopening.
+    context!.emit('remote-tunnel/state', { status: 'ended' })
+    await expect.poll(phase, { timeout: 2_000 }).toBe('failed')
+    expect(tunnel.openPorts).toHaveLength(2)
+  })
+
+  it('cancels the scheduled retry when a manual retry takes over', async () => {
+    internals.restartMax = 3
+    internals.restartBackoffBaseMs = 60_000
+    tunnel.failNext('no URL on the first attempt')
+    await boot()
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }, { timeout: 2_000 }).toBe('retrying')
+
+    expect((await controlRequest('POST', '/remote/retry')).status()).toBe(200)
+    await expect.poll(async () => {
+      const body = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { phase: string }
+      return body.phase
+    }, { timeout: 2_000 }).toBe('open')
+    // Only the boot attempt and the manual one ran: the armed 60 s retry was
+    // cancelled rather than left to open a second tunnel over the same proxy.
+    expect(tunnel.openPorts).toHaveLength(2)
+    expect(tunnel.sessionList).toHaveLength(1)
+  })
+
+  it('revokes a device and waits for the roster write before answering', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
+    const cookie = String(paired.headers['set-cookie']).split(';')[0]!
+    const deviceId = cookie.split('=')[1]!.split('.')[1]!
+    expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(200)
+
+    const revokeRes = await controlRequest('POST', '/remote/devices/' + deviceId + '/revoke')
+    expect(revokeRes.status()).toBe(200)
+    expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(401)
+    // The revocation already landed on disk when the response was written, so a
+    // restart cannot restore the device.
+    const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { deviceId: string }[]
+    expect(persisted.map(record => record.deviceId)).not.toContain(deviceId)
+  })
+
+  it('renames a device through the desktop-only control plane', async () => {
+    await boot()
+    const proxyPort = tunnel.openPorts[0]!
+    const paired = await rawRequest(proxyPort, '/pair/' + pairToken(), { host: 'fake.tunnel.example' })
+    const cookie = String(paired.headers['set-cookie']).split(';')[0]!
+    const deviceId = cookie.split('=')[1]!.split('.')[1]!
+    const renameRes = await controlRequest(
+      'POST',
+      '/remote/devices/' + deviceId + '/rename?name=' + encodeURIComponent('我的iPhone'),
+    )
+    expect(renameRes.status()).toBe(200)
+    const state = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as { devices: { deviceId: string; name: string }[] }
+    expect(state.devices).toMatchObject([{ deviceId, name: '我的iPhone' }])
+    // The renamed device keeps its cookie authority.
+    expect((await rawRequest(proxyPort, '/echo', { host: 'fake.tunnel.example', cookie })).status).toBe(200)
+  })
+
+  it('answers 400 for an invalid rename, 400 for a malformed id, and 404 for an unknown path', async () => {
+    await boot()
+    expect((await controlRequest('POST', '/remote/devices/x/rename?name=')).status()).toBe(400)
+    expect((await controlRequest('POST', '/remote/devices/x/rename?name=' + 'a'.repeat(41))).status()).toBe(400)
+    expect((await controlRequest('POST', '/remote/devices/unknown/rename?name=x')).status()).toBe(404)
+    expect((await controlRequest('POST', '/remote/devices/%E0%A4%A/revoke')).status()).toBe(400)
+    expect((await controlRequest('POST', '/remote/devices/nobody/revoke')).status()).toBe(404)
+    expect((await controlRequest('GET', '/remote/nope')).status()).toBe(404)
+    expect((await controlRequest('POST', '/remote/devices/x/drop')).status()).toBe(404)
     // node:http always sets req.url; the route also answers when it is absent.
-    const noUrl = fakeResponse()
-    route.handler({ method: 'GET', headers: {} } as never, noUrl as never)
-    expect(noUrl.status()).toBe(404)
-  })
-
-  it('answers 400 for a malformed device id and 404 for an unknown one', async () => {
-    await boot()
     const route = controlRoute()
-    const malformed = fakeResponse()
-    route.handler({ url: '/remote/devices/%E0%A4%A/revoke', method: 'POST', headers: {} } as never, malformed as never)
-    expect(malformed.status()).toBe(400)
-    expect(malformed.body()).toBe('bad device id')
-    const unknown = fakeResponse()
-    route.handler({ url: '/remote/devices/nobody/revoke', method: 'POST', headers: {} } as never, unknown as never)
-    expect(unknown.status()).toBe(404)
-    const noName = fakeResponse()
-    route.handler({ url: '/remote/devices/nobody/rename', method: 'POST', headers: {} } as never, noName as never)
-    expect(noName.status()).toBe(400)
+    const noUrl = vi.fn()
+    const noUrlEnd = vi.fn()
+    route.handler({ method: 'GET', headers: {} } as never, { writeHead: noUrl, end: noUrlEnd } as never)
+    expect(noUrl).toHaveBeenCalledWith(404, expect.anything())
   })
 
   it('logs a throwing device-change listener instead of failing the request', async () => {
     await boot()
-    const route = controlRoute()
     const proxyPort = tunnel.openPorts[0]!
     const logged = vi.spyOn(context!.logger, 'error').mockImplementation(() => {})
     context!.on('remote/devices/change', () => { throw new Error('listener exploded') })
@@ -444,9 +649,7 @@ describe('control plane surface', () => {
     expect(paired.status).toBe(302)
     expect(logged).toHaveBeenCalledWith(expect.any(Error))
 
-    const stopRes = fakeResponse()
-    route.handler({ url: '/remote/stop', method: 'POST', headers: {} } as never, stopRes as never)
-    expect(stopRes.status()).toBe(200)
+    expect((await controlRequest('POST', '/remote/stop')).status()).toBe(200)
   })
 
   it('hands a device the bare root when the tunnel has already ended', async () => {
@@ -458,21 +661,25 @@ describe('control plane surface', () => {
     context!.emit('remote-tunnel/state', { status: 'ended' })
     await new Promise(resolve => setTimeout(resolve, 20))
 
-    // No live session: the state read reports a down tunnel with no URL, a pair
-    // issue is unavailable, and pairing falls back to the bare root.
-    const stateRes = fakeResponse()
-    route.handler({ url: '/remote/state', method: 'GET', headers: {} } as never, stateRes as never)
-    expect(JSON.parse(stateRes.body())).toEqual({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-    const pairRes = fakeResponse()
-    route.handler({ url: '/remote/pair/issue', method: 'POST', headers: {} } as never, pairRes as never)
+    // No live session: state reports failed with the budget spent, a pair issue
+    // is unavailable, and pairing falls back to the bare root.
+    const state = JSON.parse((await controlRequest('GET', '/remote/state')).body()) as {
+      phase: string
+      tunnelUrl: string | null
+      pairUrl: string | null
+      devices: unknown[]
+    }
+    expect(state).toMatchObject({ phase: 'failed', tunnelUrl: null, pairUrl: null, devices: [] })
+    const pairRes = await controlRequest('POST', '/remote/pair/issue')
     expect(pairRes.status()).toBe(503)
     expect(pairRes.body()).toBe('tunnel unavailable')
     const paired = await rawRequest(proxyPort, '/pair/' + token, { host: 'fake.tunnel.example' })
     expect(paired.status).toBe(302)
     expect(paired.headers.location).toBe('/')
+    void route
   })
 
-  it('republishes a liveness touch and appends the day-rolled cookie refresh', async () => {
+  it('republishes a liveness touch and widens the day-rolled cookie refresh', async () => {
     // Seed the roster and secret so the paired cookie is minted before boot: a
     // lastSeen from an earlier UTC day both crosses the touch-notify interval
     // and rolls the cookie's Max-Age on the relayed response.
@@ -505,11 +712,13 @@ describe('control plane surface', () => {
       host: 'fake.tunnel.example', cookie: COOKIE_NAME + '=' + mintCookie(secret, 'seed-plain'),
     })
     expect(plain.headers['set-cookie']).toEqual([expect.stringContaining(COOKIE_NAME + '=v3.seed-plain.')])
-    // The liveness touches are not structural, so the roster is republished but
-    // never persisted.
     expect(changes).toHaveLength(2)
-    const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { lastSeen: number }[]
-    expect(persisted.map(record => record.lastSeen)).toEqual([seededLastSeen, seededLastSeen])
+    // A day rollover is liveness worth persisting: a restart must not read the
+    // device back with its two-day-old lastSeen and treat it as nearly expired.
+    await expect.poll(async () => {
+      const persisted = JSON.parse(await readFile(join(root!, 'secrets', 'remote-roster.json'), 'utf8')) as { lastSeen: number }[]
+      return persisted.every(record => record.lastSeen > seededLastSeen)
+    }, { timeout: 2_000 }).toBe(true)
   })
 })
 

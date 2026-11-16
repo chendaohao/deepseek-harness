@@ -262,13 +262,71 @@ describe('handlePairing', () => {
     const { res: limitedRes, calls: limitedCalls } = response()
     expect(policy.handlePairing(request({}), limitedRes, '/pair/AAAA')).toBe(true)
     expect(limitedCalls[0]!.status).toBe(429)
-    expect(limitedCalls[0]!.headers?.['retry-after']).toBe('10')
+    // Retry-After is defined in seconds: the whole remaining window.
+    expect(limitedCalls[0]!.headers?.['retry-after']).toBe('600')
     // A correct token always succeeds, whatever the failure window holds.
     const { res: goodRes, calls: goodCalls } = response()
     expect(policy.handlePairing(request({}), goodRes, '/pair/' + devices.issueToken(NOW))).toBe(true)
     expect(goodCalls[0]!.status).toBe(302)
     // Success clears the window: failures start from zero again.
     expect(failedPairingStatus(policy)).toBe(401)
+  })
+
+  it('reports the remaining window in seconds as Retry-After shrinks', () => {
+    const devices = registry()
+    let now = NOW
+    const policy = createAccessPolicy(secret, devices, {
+      now: () => now, pairMaxAttempts: 1, pairWindowMs: 120_000,
+    })
+    expect(failedPairingStatus(policy)).toBe(401)
+    const { res: firstRes, calls: firstCalls } = response()
+    expect(policy.handlePairing(request({}), firstRes, '/pair/AAAA')).toBe(true)
+    expect(firstCalls[0]!.headers?.['retry-after']).toBe('120')
+    // Half the window later the header names what is actually left.
+    now += 60_000
+    const { res: laterRes, calls: laterCalls } = response()
+    expect(policy.handlePairing(request({}), laterRes, '/pair/AAAA')).toBe(true)
+    expect(laterCalls[0]!.headers?.['retry-after']).toBe('60')
+  })
+
+  it('keeps the bucket map bounded under an unbounded stream of distinct keys', () => {
+    const devices = registry()
+    const policy = createAccessPolicy(secret, devices, {
+      now: () => NOW, pairMaxAttempts: 1,
+    })
+    // Every distinct User-Agent is a new bucket; the map must not grow without
+    // limit, and the oldest buckets are the ones dropped.
+    for (let index = 0; index < 5_000; index++) {
+      const req = request({ headers: { 'user-agent': 'agent-' + String(index) } })
+      policy.handlePairing(req, response().res, '/pair/AAAA')
+    }
+    // The newest bucket still holds its failure: the oldest were evicted first.
+    const newest = request({ headers: { 'user-agent': 'agent-4999' } })
+    const { res, calls } = response()
+    expect(policy.handlePairing(newest, res, '/pair/AAAA')).toBe(true)
+    expect(calls[0]!.status).toBe(429)
+    const oldest = request({ headers: { 'user-agent': 'agent-0' } })
+    const { res: oldestRes, calls: oldestCalls } = response()
+    expect(policy.handlePairing(oldest, oldestRes, '/pair/AAAA')).toBe(true)
+    expect(oldestCalls[0]!.status).toBe(401)
+  })
+
+  it('refuses to pair while the owner has stopped remote control', () => {
+    const devices = registry()
+    let enabled = true
+    const policy = createAccessPolicy(secret, devices, { now: () => NOW, pairingEnabled: () => enabled })
+    const token = devices.issueToken(NOW)
+    enabled = false
+    const { res, calls } = response()
+    expect(policy.handlePairing(request({}), res, '/pair/' + token)).toBe(true)
+    expect(calls[0]!.status).toBe(401)
+    expect(devices.snapshot()).toEqual([])
+    // The same token still pairs once the owner starts again, because a
+    // refused attempt does not consume it.
+    enabled = true
+    const { res: afterRes, calls: afterCalls } = response()
+    expect(policy.handlePairing(request({}), afterRes, '/pair/' + token)).toBe(true)
+    expect(afterCalls[0]!.status).toBe(302)
   })
 
   it('opens a fresh window after the window elapses', () => {

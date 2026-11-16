@@ -16,6 +16,23 @@ import { PAIR_REQUIRED_PAGE, type AccessPolicy, type AuthorizeResult } from './p
 
 export { PROXIED_HEADER }
 
+/**
+ * Format one upstream authority for a Host header or a dial URL. An IPv6
+ * literal carries colons of its own, so it must be bracketed or the port is
+ * unreadable: `::1:3080` names no valid authority, while `[::1]:3080` does.
+ * @param host - the target host, IPv4/hostname, or a bare IPv6 literal.
+ * @param port - the target port.
+ * @returns the authority text shared by the HTTP Host header and the WS dial URL.
+ */
+function authority(host: string, port: number): string {
+  // A `%zone` suffix is an interface selector, not address text, and no
+  // authority can express it: the dial target keeps the address without it.
+  const zoneAt = host.indexOf('%')
+  const address = zoneAt === -1 ? host : host.slice(0, zoneAt)
+  const name = address.includes(':') ? '[' + address + ']' : address
+  return name + ':' + String(port)
+}
+
 /** Header names never relayed across a proxy hop. */
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade',
@@ -211,7 +228,7 @@ export async function createRemoteProxy(options: RemoteProxyOptions): Promise<Re
       if (lower === 'host' || HOP_BY_HOP.has(lower) || BROWSER_TRUST_HEADERS.has(lower) || FORWARDING_HEADERS.has(lower) || WEBSOCKET_HEADERS.has(lower) || lower === PROXIED_HEADER) continue
       headers[name] = value
     }
-    headers.host = targetHost + ':' + String(targetPort)
+    headers.host = authority(targetHost, targetPort)
     headers[PROXIED_HEADER] = '1'
     headers.connection = 'close'
     const proxyReq = httpRequest({
@@ -269,7 +286,7 @@ export async function createRemoteProxy(options: RemoteProxyOptions): Promise<Re
     }
     wss.handleUpgrade(req, socket, head, (downstream) => {
       /* v8 ignore next -- node:http always sets url on server upgrade requests */
-      const upstream = new WebSocket('ws://' + targetHost + ':' + String(targetPort) + (req.url ?? ''), {
+      const upstream = new WebSocket('ws://' + authority(targetHost, targetPort) + (req.url ?? ''), {
         // A socket with no extension sends every frame uncompressed regardless of
         // its per-frame `compress` argument, so the relay's existing decisions
         // stay correct on this leg. Only the diagnostic turns compression back on.
@@ -278,7 +295,13 @@ export async function createRemoteProxy(options: RemoteProxyOptions): Promise<Re
         // upgrade by cookie. Relay the visitor's Cookie header so a tunneled
         // upgrade passes it exactly like the relayed HTTP requests do; an
         // anonymous dial is rejected and tears the pair down mid-handshake.
-        ...(req.headers.cookie === undefined ? {} : { headers: { cookie: req.headers.cookie } }),
+        // The proxied marker rides the same dial: without it the upstream
+        // upgrade looks locally originated while every relayed HTTP request
+        // does not, and source classification disagrees between the two legs.
+        headers: {
+          ...(req.headers.cookie === undefined ? {} : { cookie: req.headers.cookie }),
+          [PROXIED_HEADER]: '1',
+        },
       })
       upstreamClients.add(upstream)
       upstream.on('close', () => { upstreamClients.delete(upstream) })

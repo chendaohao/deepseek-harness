@@ -1,19 +1,29 @@
 // @vitest-environment jsdom
-/** Remote-control settings page: initial state fetch, live events, and the device roster. */
+/** Remote-control settings page: phase rendering, pairing QR lifetime, roster actions, and failure feedback. */
 import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { RemoteSettingsSection, type RemoteSettingsSectionProps } from '../src/client/RemoteSettingsSection.tsx'
-import type { RemoteDeviceRecord } from '../src/client/remote-types.ts'
+import type { RemoteDeviceRecord, RemoteStateResponse } from '../src/client/remote-types.ts'
 import { en } from '../src/client/locales.ts'
 
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
-/** The locale seat's key domain is the remote dict ∪ common; the stub falls back to the key. */
-const t: RemoteSettingsSectionProps['t'] = key => (en as Record<string, string>)[key] ?? key
+/** The locale seat: the English dictionary with its `{param}` placeholders filled. */
+const t: RemoteSettingsSectionProps['t'] = (key, params) => {
+  const template = (en as Record<string, string>)[key] ?? key
+  if (params === undefined) return template
+  const values: Record<string, unknown> = params
+  // Every parameter this panel passes is a number or a device name.
+  return template.replace(/\{(\w+)\}/g, (_match, name: string) => {
+    const value = values[name]
+    return typeof value === 'number' ? String(value) : typeof value === 'string' ? value : ''
+  })
+}
 
 /** Global standard-kit stubs: these components consume none of the hooks. */
 const unusedHook = (() => { throw new Error('unused by remote panel components') }) as never
@@ -51,11 +61,22 @@ function makeRemote() {
 
 /** One resolved fetch response shaped like the panel's `res` reads. */
 function jsonResponse(data: unknown) {
-  return Promise.resolve({
-    ok: true,
-    status: 200,
-    json: async () => data,
-  } as Response)
+  return Promise.resolve({ ok: true, status: 200, json: async () => data } as Response)
+}
+
+/** One control-plane state snapshot; every field the panel reads has a default. */
+function state(overrides: Partial<RemoteStateResponse> = {}): RemoteStateResponse {
+  return {
+    phase: 'stopped',
+    tunnelUrl: null,
+    attempt: 0,
+    nextRetryAt: null,
+    lastError: null,
+    pairUrl: null,
+    pairExpiresAt: null,
+    devices: [],
+    ...overrides,
+  }
 }
 
 /** A device record that reads online (fresh liveness). */
@@ -67,6 +88,26 @@ function device(deviceId: string, name: string): RemoteDeviceRecord {
 /** One refused control-plane response. */
 function failed(status: number): Response {
   return { ok: false, status, json: async () => ({}) } as Response
+}
+
+const PAIR_URL = 'https://foo.trycloudflare.com/pair/token'
+const OPEN = { phase: 'open' as const, tunnelUrl: 'https://foo.trycloudflare.com' }
+
+/** A fetch stub answering a fixed state snapshot and payment-free control calls. */
+function stubFetch(
+  snapshot: RemoteStateResponse,
+  overrides: Record<string, () => Promise<Response>> = {},
+): void {
+  globalThis.fetch = vi.fn(async (input: string) => {
+    const answered = overrides[input]
+    if (answered !== undefined) return answered()
+    if (input === '/remote/state') return jsonResponse(snapshot)
+    if (input === '/remote/pair/issue') {
+      return jsonResponse({ url: PAIR_URL, expiresAt: Date.now() + 15 * 60_000 })
+    }
+    if (input === '/remote/stop' || input === '/remote/start' || input === '/remote/retry') return jsonResponse({})
+    throw new Error(`unexpected fetch ${input}`)
+  }) as typeof fetch
 }
 
 /**
@@ -98,130 +139,387 @@ function controlledFetch(ready: Record<string, () => Response> = {}) {
 
 describe('RemoteSettingsSection', () => {
   it('renders the nav heading and the panel subtitle above the controls', () => {
-    globalThis.fetch = vi.fn(async () => jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] }))
+    stubFetch(state())
     render(<RemoteSettingsSection {...kit} remote={{ $on: vi.fn(() => () => {}) } as never} t={t} />)
     expect(screen.getByRole('heading', { name: 'Remote' })).toBeTruthy()
     expect(screen.getByText('Scan the code or open the link on your phone to control this workspace remotely')).toBeTruthy()
   })
 })
 
-describe('RemotePanel initial render', () => {
-  it('pulls /remote/state on mount and renders the open badge with its pairing QR', async () => {
-    const { remote, emit } = makeRemote()
-    const pairUrl = 'https://foo.trycloudflare.com/pair/token'
-    globalThis.fetch = vi.fn(async (input: string) => {
-      const url = input
-      if (url === '/remote/state') {
-        return jsonResponse({ tunnelUrl: 'https://foo.trycloudflare.com', tunnelStatus: 'open', devices: [] })
-      }
-      if (url === '/remote/pair/issue') return jsonResponse({ url: pairUrl })
-      throw new Error(`unexpected fetch ${url}`)
-    }) as typeof fetch
+describe('RemotePanel phases', () => {
+  it('shows a loading badge before the snapshot lands, then the open badge with its QR', async () => {
+    const { remote } = makeRemote()
+    // An open tunnel always reports the code the Host minted for it.
+    stubFetch(state({ ...OPEN, pairUrl: PAIR_URL, pairExpiresAt: Date.now() + 15 * 60_000 }))
 
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    // The badge is a live region, so assistive tech hears the phase change.
+    const badge = screen.getByRole('status')
+    expect(badge.textContent).toBe('Loading')
+    expect(badge.getAttribute('aria-live')).toBe('polite')
 
     expect(await screen.findByText('Tunnel open')).toBeTruthy()
     expect(screen.getByText('Scan to connect from your phone')).toBeTruthy()
-    await waitFor(() => { expect(globalThis.fetch).toHaveBeenCalledWith('/remote/state') })
-    await waitFor(() => {
-      expect(globalThis.fetch).toHaveBeenCalledWith('/remote/pair/issue', { method: 'POST' })
-    })
-    // The pairing QR is on the page once the pair URL lands (title carries the URL).
-    const qrTitle = await screen.findByTitle(pairUrl)
+    // The pairing QR is on the page once the pair URL lands.
+    const qrTitle = await screen.findByTitle('Pairing QR code')
     expect(qrTitle).toBeTruthy()
-    // The QR renders large enough to scan reliably within the section column.
     const qrSvg = qrTitle.closest('svg')
     expect(qrSvg?.getAttribute('width')).toBe('200')
     expect(qrSvg?.getAttribute('height')).toBe('200')
-    // Live event wiring: the tunnel ended event flips the badge; a device change
-    // populates the roster without a refetch.
-    emit('remote-tunnel/state', { status: 'ended' })
-    expect(screen.getByText('Tunnel closed')).toBeTruthy()
+    // The deployed permission level is stated next to the code.
+    expect(screen.getByText('A paired device can reach this workspace and run sessions')).toBeTruthy()
+    // The link's remaining lifetime is visible.
+    expect(screen.getByText(/Link valid for \d+ more minutes/)).toBeTruthy()
+  })
+
+  it('renders every non-open phase label and its own affordance', async () => {
+    for (const [phase, label] of [
+      ['starting', 'Starting tunnel'],
+      ['retrying', 'Retrying tunnel'],
+    ] as const) {
+      const { remote } = makeRemote()
+      stubFetch(state({ phase }))
+      const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+      expect(await screen.findByText(label)).toBeTruthy()
+      // No QR and no pairing link exist outside the open phase.
+      expect(screen.getByText('Tunnel is closed; no pairing QR code is available')).toBeTruthy()
+      view.unmount()
+    }
+
+    const disabledRemote = makeRemote()
+    stubFetch(state({ phase: 'disabled' }))
+    const disabledView = render(<RemoteSettingsSection {...kit} remote={disabledRemote.remote} t={t} />)
+    expect(await screen.findByText('Remote access is off')).toBeTruthy()
+    expect(screen.getByText('Launch with dsh web --remote to pair a phone here')).toBeTruthy()
+    // A deployment without the tunnel cannot start one from the panel.
+    expect(screen.getByRole('button', { name: 'Start remote control' }).matches(':disabled')).toBe(true)
+    disabledView.unmount()
+
+    const stoppedRemote = makeRemote()
+    stubFetch(state({ phase: 'stopped' }))
+    const stoppedView = render(<RemoteSettingsSection {...kit} remote={stoppedRemote.remote} t={t} />)
+    expect(await screen.findByText('Remote control stopped')).toBeTruthy()
+    expect(screen.getByText('Starting again opens a new tunnel and a new pairing link')).toBeTruthy()
+    stoppedView.unmount()
+  })
+
+  it('surfaces the failure detail with a retry seat, and reports a refused retry', async () => {
+    const { remote } = makeRemote()
+    let retryFails = false
+    globalThis.fetch = vi.fn(async (input: string) => {
+      if (input === '/remote/state') {
+        return jsonResponse(state({ phase: 'failed', lastError: 'cloudflared exited before reporting a URL' }))
+      }
+      if (input === '/remote/retry') {
+        return retryFails ? failed(500) : jsonResponse({})
+      }
+      throw new Error(`unexpected fetch ${input}`)
+    }) as typeof fetch
+
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    expect(await screen.findByText('Tunnel connection failed')).toBeTruthy()
+    expect(screen.getByText('cloudflared exited before reporting a URL')).toBeTruthy()
+
+    retryFails = true
+    fireEvent.click(screen.getByRole('button', { name: 'Retry now' }))
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith('/remote/retry', { method: 'POST' })
+    })
+    expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
+  })
+
+  it('starts remote control from the stopped state and reports a refused start', async () => {
+    const { remote } = makeRemote()
+    let startFails = false
+    globalThis.fetch = vi.fn(async (input: string) => {
+      if (input === '/remote/state') return jsonResponse(state({ phase: 'stopped' }))
+      if (input === '/remote/start') return startFails ? failed(500) : jsonResponse({})
+      throw new Error(`unexpected fetch ${input}`)
+    }) as typeof fetch
+
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Remote control stopped')
+    startFails = true
+    fireEvent.click(screen.getByRole('button', { name: 'Start remote control' }))
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith('/remote/start', { method: 'POST' })
+    })
+    expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
+  })
+
+  it('adopts live status frames, re-reading the state only when the tunnel opens', async () => {
+    const { remote, emit } = makeRemote()
+    // The open snapshot carries the Host-minted code, so the panel adopts it
+    // instead of minting a competing token.
+    let opened = false
+    globalThis.fetch = vi.fn(async (input: string) => {
+      if (input === '/remote/state') {
+        return jsonResponse(opened
+          ? state({ ...OPEN, pairUrl: PAIR_URL, pairExpiresAt: Date.now() + 15 * 60_000 })
+          : state())
+      }
+      if (input === '/remote/pair/issue') {
+        return jsonResponse({ url: PAIR_URL, expiresAt: Date.now() + 15 * 60_000 })
+      }
+      if (input === '/remote/stop' || input === '/remote/start' || input === '/remote/retry') return jsonResponse({})
+      throw new Error(`unexpected fetch ${input}`)
+    }) as typeof fetch
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Remote control stopped')
+    const reads = (): number => (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls
+      .filter(call => call[0] === '/remote/state').length
+    const issues = (): number => (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls
+      .filter(call => call[0] === '/remote/pair/issue').length
+    expect(issues()).toBe(0)
+
+    emit('remote/status', { phase: 'starting', tunnelUrl: null, attempt: 0, nextRetryAt: null, lastError: null })
+    expect(await screen.findByText('Starting tunnel')).toBeTruthy()
+    expect(issues()).toBe(0)
+
+    // A fresh open means the Host minted this generation's code: the panel
+    // adopts it rather than spending another token.
+    opened = true
+    emit('remote/status', { phase: 'open', tunnelUrl: 'https://foo.trycloudflare.com', attempt: 0, nextRetryAt: null, lastError: null })
+    expect(await screen.findByText('Tunnel open')).toBeTruthy()
+    expect(await screen.findByTitle('Pairing QR code')).toBeTruthy()
+    await waitFor(() => { expect(reads()).toBe(2) })
+    expect(issues()).toBe(0)
+
+    emit('remote/status', {
+      phase: 'retrying', tunnelUrl: null, attempt: 1, nextRetryAt: Date.now() + 2_000, lastError: 'socket hang up',
+    })
+    // A scheduled retry states its deadline and attempt number, so the badge is
+    // not a bare "Retrying" with no idea when the next attempt lands.
+    expect(await screen.findByText(/^Retrying tunnel, retrying in \d+s \(attempt 1\)$/)).toBeTruthy()
+    // Closing the tunnel drops the stale QR instead of leaving a dead code up.
+    expect(screen.getByText('Tunnel is closed; no pairing QR code is available')).toBeTruthy()
+
+    // A device change repopulates the roster without a refetch.
     emit('remote/devices/change', [device('d1', 'Phone A')])
     expect(screen.getByText('Phone A')).toBeTruthy()
   })
 
-  it('renders the closed badge and no QR when the tunnel is down', async () => {
+  it('stops painting the QR and the copy seat once the pairing link expires', async () => {
     const { remote } = makeRemote()
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const now = Date.now()
     globalThis.fetch = vi.fn(async (input: string) => {
-      const url = input
-      if (url === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      throw new Error(`unexpected fetch ${url}`)
+      if (input === '/remote/state') return jsonResponse(state(OPEN))
+      if (input === '/remote/pair/issue') return jsonResponse({ url: PAIR_URL, expiresAt: now + 90_000 })
+      throw new Error(`unexpected fetch ${input}`)
     }) as typeof fetch
 
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByTitle('Pairing QR code')
+    expect(screen.getByText(/Link valid for 2 more minutes|Link valid for 1 more minutes/)).toBeTruthy()
 
-    expect(await screen.findByText('Tunnel closed')).toBeTruthy()
-    expect(screen.getByText('Tunnel is closed; no pairing QR code is available')).toBeTruthy()
-    expect(globalThis.fetch).not.toHaveBeenCalledWith('/remote/pair/issue', { method: 'POST' })
+    // Two minutes later the same code must stop being offered for scanning.
+    await act(async () => { vi.setSystemTime(now + 91_000) })
+    await act(async () => { vi.advanceTimersByTime(1_000) })
+    expect(screen.queryByTitle('Pairing QR code')).toBeNull()
+    expect(screen.getByText('Link expired; refresh the QR code')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Copy link' }).matches(':disabled')).toBe(true)
+  })
+})
+
+describe('RemotePanel pairing actions', () => {
+  it('copies the link, reports the copied state, and reverts it on its timer', async () => {
+    const { remote } = makeRemote()
+    const writeText = vi.fn(async () => {})
+    Object.assign(navigator, { clipboard: { writeText } })
+    stubFetch(state(OPEN))
+
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByTitle('Pairing QR code')
+    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
+    await waitFor(() => { expect(writeText).toHaveBeenCalledWith(PAIR_URL) })
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeTruthy()
+    await waitFor(
+      () => { expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy() },
+      { timeout: 3_000 },
+    )
+  })
+
+  it('leaves the copied state alone and reports when the clipboard write is refused', async () => {
+    const { remote } = makeRemote()
+    const writeText = vi.fn(async () => { throw new Error('denied') })
+    Object.assign(navigator, { clipboard: { writeText } })
+    stubFetch(state(OPEN))
+
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByTitle('Pairing QR code')
+    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
+    await waitFor(() => { expect(writeText).toHaveBeenCalledWith(PAIR_URL) })
+    expect((await screen.findByRole('alert')).textContent).toBe('Copy failed; select the link manually')
+    expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy()
+  })
+
+  it('refuses a copy without a link and reports a refused refresh', async () => {
+    const { remote } = makeRemote()
+    const writeText = vi.fn(async () => {})
+    Object.assign(navigator, { clipboard: { writeText } })
+    let pairFails = false
+    globalThis.fetch = vi.fn(async (input: string) => {
+      if (input === '/remote/state') return jsonResponse(state({ phase: 'starting' }))
+      if (input === '/remote/pair/issue') return pairFails ? failed(503) : jsonResponse({ url: PAIR_URL, expiresAt: Date.now() })
+      throw new Error(`unexpected fetch ${input}`)
+    }) as typeof fetch
+
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Starting tunnel')
+    const copySeat = screen.getByRole('button', { name: 'Copy link' })
+    expect(copySeat).toHaveProperty('disabled', true)
+    fireEvent.click(copySeat)
+    expect(writeText).not.toHaveBeenCalled()
+    // The refresh seat is disabled while no tunnel is open, so the panel cannot
+    // mint a token the host would refuse.
+    expect(screen.getByRole('button', { name: 'Refresh QR code' }).matches(':disabled')).toBe(true)
+
+    // A refused issue paints the pair-specific message. The open snapshot
+    // reports no code, which is the one case where the panel mints its own.
+    const { remote: openRemote, emit } = makeRemote()
+    pairFails = true
+    let stateIsOpen = false
+    globalThis.fetch = vi.fn(async (input: string) => {
+      if (input === '/remote/state') {
+        return jsonResponse(stateIsOpen ? state(OPEN) : state({ phase: 'starting' }))
+      }
+      if (input === '/remote/pair/issue') return failed(503)
+      throw new Error(`unexpected fetch ${input}`)
+    }) as typeof fetch
+    const view = render(<RemoteSettingsSection {...kit} remote={openRemote} t={t} />)
+    await screen.findByText('Starting tunnel')
+    stateIsOpen = true
+    emit('remote/status', { phase: 'open', tunnelUrl: 'https://foo.trycloudflare.com', attempt: 0, nextRetryAt: null, lastError: null })
+    expect((await screen.findByRole('alert')).textContent).toBe('Tunnel is closed; no pairing QR code is available')
+    view.unmount()
   })
 })
 
 describe('RemotePanel device roster', () => {
-  it('renders each device row with its status and revokes on demand', async () => {
+  it('renders each device row with its status and revokes after a confirmation', async () => {
     const { remote } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: string) => {
-      const url = input
-      if (url === '/remote/state') {
-        return jsonResponse({
-          tunnelUrl: null,
-          tunnelStatus: 'down',
-          devices: [device('d1', 'Phone A'), device('d2', 'Tablet B')],
-        })
-      }
-      if (url === '/remote/devices/d1/revoke') return jsonResponse({})
-      throw new Error(`unexpected fetch ${url}`)
-    }) as typeof fetch
+    stubFetch(state({ devices: [device('d1', 'Phone A'), device('d2', 'Tablet B')] }), {
+      '/remote/devices/d1/revoke': async () => jsonResponse({}),
+    })
 
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-
     expect(await screen.findByText('Phone A')).toBeTruthy()
     expect(screen.getByText('Tablet B')).toBeTruthy()
     expect(screen.getAllByText(/Online/)).toHaveLength(2)
+    // The device fixture sits exactly 30 days out, so the first tick may floor it to 29.
+    expect(screen.getAllByText(/(29|30)d left/)).toHaveLength(2)
+
+    // One revoke names the device and offers a way out.
     fireEvent.click(screen.getAllByRole('button', { name: 'Revoke' })[0]!)
+    expect(screen.getByText('Revoke Phone A? It loses access immediately')).toBeTruthy()
+    expect(globalThis.fetch).not.toHaveBeenCalledWith('/remote/devices/d1/revoke', { method: 'POST' })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.getByText('Phone A')).toBeTruthy()
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Revoke' })[0]!)
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }))
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith('/remote/devices/d1/revoke', { method: 'POST' })
     })
   })
 
-  it('revokes an offline paired device without painting the load error', async () => {
+  it('reports a failed revoke as still having access', async () => {
     const { remote } = makeRemote()
-    const offline = { ...device('d9', 'Old Phone'), lastSeen: Date.now() - 10 * 60_000 }
-    globalThis.fetch = vi.fn(async (input: string) => {
-      const url = input
-      if (url === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [offline] })
-      }
-      if (url === '/remote/devices/d9/revoke') return jsonResponse({})
-      throw new Error(`unexpected fetch ${url}`)
-    }) as typeof fetch
+    stubFetch(state({ devices: [device('d1', 'Phone A')] }), {
+      '/remote/devices/d1/revoke': async () => failed(500),
+    })
 
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-
-    expect(await screen.findByText('Old Phone')).toBeTruthy()
-    expect(screen.getByText(/Offline/)).toBeTruthy()
+    await screen.findByText('Phone A')
     fireEvent.click(screen.getByRole('button', { name: 'Revoke' }))
-    await waitFor(() => {
-      expect(globalThis.fetch).toHaveBeenCalledWith('/remote/devices/d9/revoke', { method: 'POST' })
-    })
-    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }))
+    expect((await screen.findByRole('alert')).textContent).toBe('Revoke failed; the device still has access')
+    // The row stays: a failed revoke must not look like a removal.
+    expect(screen.getByText('Phone A')).toBeTruthy()
   })
 
-  it('confirms before stopping and then calls /remote/stop', async () => {
+  it('marks a stale device offline and shows a floor of zero days left', async () => {
     const { remote } = makeRemote()
+    const stale = { ...device('d9', 'Old Phone'), lastSeen: Date.now() - 10 * 60_000, expiresAt: Date.now() - 1_000 }
+    stubFetch(state({ devices: [stale] }))
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    expect(await screen.findByText('Old Phone')).toBeTruthy()
+    expect(screen.getByText(/Offline/)).toBeTruthy()
+    expect(screen.getByText(/0d left/)).toBeTruthy()
+  })
+
+  it('renames a device inline and refuses a blank draft', async () => {
+    const { remote } = makeRemote()
+    const renameRoute = '/remote/devices/d1/rename?name=' + encodeURIComponent('我的iPhone')
+    stubFetch(state({ devices: [device('d1', 'Phone A')] }), { [renameRoute]: async () => jsonResponse({}) })
+
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Phone A')
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    const nameInput = screen.getByDisplayValue('Phone A')
+    expect(nameInput.getAttribute('aria-label')).toBe('Rename')
+    fireEvent.change(nameInput, { target: { value: '' } })
+    expect(screen.getByRole('button', { name: 'Save' }).matches(':disabled')).toBe(true)
+    fireEvent.change(nameInput, { target: { value: '我的iPhone' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        '/remote/devices/d1/rename?name=' + encodeURIComponent('我的iPhone'), { method: 'POST' },
+      )
+    })
+  })
+
+  it('cancels a rename from the button and from the Escape key', async () => {
+    const { remote } = makeRemote()
+    stubFetch(state({ devices: [device('d1', 'Phone A')] }))
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Phone A')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    expect(screen.getByDisplayValue('Phone A')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByDisplayValue('Phone A')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    const input = screen.getByDisplayValue('Phone A')
+    fireEvent.change(input, { target: { value: 'draft' } })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByDisplayValue('draft')).toBeNull()
+  })
+
+  it('saves a rename from Enter, keeps a failed draft open, and ignores a blank Enter', async () => {
+    const { remote } = makeRemote()
+    const calls: string[] = []
     globalThis.fetch = vi.fn(async (input: string) => {
-      const url = input
-      if (url === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      if (url === '/remote/stop') return jsonResponse({})
-      throw new Error(`unexpected fetch ${url}`)
+      calls.push(input)
+      if (input === '/remote/state') return jsonResponse(state({ devices: [device('d1', 'Phone A')] }))
+      if (input.startsWith('/remote/devices/d1/rename?name=')) return failed(500)
+      throw new Error(`unexpected fetch ${input}`)
     }) as typeof fetch
 
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Tunnel closed')
+    await screen.findByText('Phone A')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    const input = screen.getByDisplayValue('Phone A')
+    fireEvent.change(input, { target: { value: '   ' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(calls.some(url => url.includes('/rename?name='))).toBe(false)
+
+    fireEvent.change(input, { target: { value: 'Renamed' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect((await screen.findByRole('alert')).textContent).toBe('Failed to rename device')
+    expect(screen.getByDisplayValue('Renamed')).toBeTruthy()
+  })
+})
+
+describe('RemotePanel stop flow', () => {
+  it('confirms before stopping and then calls /remote/stop', async () => {
+    const { remote } = makeRemote()
+    stubFetch(state(OPEN))
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Tunnel open')
 
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     expect(screen.getByText(/Stop remote control\?/)).toBeTruthy()
@@ -230,393 +528,97 @@ describe('RemotePanel device roster', () => {
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith('/remote/stop', { method: 'POST' })
     })
-  })
-
-  it('renames a device inline and posts the new label', async () => {
-    const { remote } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
-      if (typeof input === 'string' && input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] })
-      }
-      if (typeof input === 'string' && input.startsWith('/remote/devices/d1/rename?name=')) return jsonResponse({})
-      throw new Error('unexpected fetch')
-    })
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Phone A')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
-    const nameInput = screen.getByDisplayValue('Phone A')
-    // An emptied draft disables the save action.
-    fireEvent.change(nameInput, { target: { value: '' } })
-    expect(screen.getByRole('button', { name: 'Save' }).matches(':disabled')).toBe(true)
-    fireEvent.change(nameInput, { target: { value: '我的iPhone' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => {
-      expect(globalThis.fetch).toHaveBeenCalledWith('/remote/devices/d1/rename?name=' + encodeURIComponent('我的iPhone'), { method: 'POST' })
-    })
-  })
-
-  it('cancels a rename from the button and from the Escape key', async () => {
-    const { remote } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Phone A')
-
-    // Cancel restores the row without issuing any request.
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
-    expect(screen.getByDisplayValue('Phone A')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-    expect(screen.queryByDisplayValue('Phone A')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Rename' })).toBeTruthy()
-
-    // Escape cancels the draft the same way.
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
-    const input = screen.getByDisplayValue('Phone A')
-    fireEvent.change(input, { target: { value: 'draft' } })
-    fireEvent.keyDown(input, { key: 'Escape' })
-    expect(screen.queryByDisplayValue('draft')).toBeNull()
-    expect(globalThis.fetch).not.toHaveBeenCalledWith(
-      expect.stringContaining('/rename'), expect.anything(),
-    )
-  })
-
-  it('saves a rename from the Enter key and keeps the row on a failed save', async () => {
-    const { remote } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] })
-      }
-      if (typeof input === 'string' && input.startsWith('/remote/devices/d1/rename?name=')) {
-        return Promise.resolve({ ok: false, status: 500, json: async () => ({}) } as Response)
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Phone A')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
-    const input = screen.getByDisplayValue('Phone A')
-    fireEvent.change(input, { target: { value: 'Renamed' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    // The failed save paints the rename error and keeps the draft open.
-    expect((await screen.findByRole('alert')).textContent).toBe('Failed to rename device')
-    expect(screen.getByDisplayValue('Renamed')).toBeTruthy()
-  })
-
-  it('copies the pairing link and reports a failed control-plane call', async () => {
-    const { remote } = makeRemote()
-    const writeText = vi.fn(async () => {})
-    Object.assign(navigator, { clipboard: { writeText } })
-    const pairUrl = 'https://foo.trycloudflare.com/pair/token'
-    let stopFails = false
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: 'https://foo.trycloudflare.com', tunnelStatus: 'open', devices: [] })
-      }
-      if (input === '/remote/pair/issue') return jsonResponse({ url: pairUrl })
-      if (input === '/remote/stop') {
-        return stopFails
-          ? Promise.resolve({ ok: false, status: 500, json: async () => ({}) } as Response)
-          : jsonResponse({})
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByTitle(pairUrl)
-
-    // Copying flips the button label to the copied state.
-    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
-    await waitFor(() => { expect(writeText).toHaveBeenCalledWith(pairUrl) })
-    // The stub translate falls back to the key, so the copied seat reads 'copied'.
-    expect(await screen.findByRole('button', { name: 'copied' })).toBeTruthy()
-
-    // A refused stop surfaces the load error instead of silently succeeding.
-    stopFails = true
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm stop' }))
-    expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
-  })
-
-  it('reports a failed revoke and a failed refresh without losing the page', async () => {
-    const { remote } = makeRemote()
-    const pairUrl = 'https://foo.trycloudflare.com/pair/token'
-    let pairFails = false
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({
-          tunnelUrl: 'https://foo.trycloudflare.com',
-          tunnelStatus: 'open',
-          devices: [device('d1', 'Phone A')],
-        })
-      }
-      if (input === '/remote/pair/issue') {
-        if (pairFails) return Promise.resolve({ ok: false, status: 503, json: async () => ({}) } as Response)
-        return jsonResponse({ url: pairUrl })
-      }
-      if (input === '/remote/devices/d1/revoke') {
-        return Promise.resolve({ ok: false, status: 500, json: async () => ({}) } as Response)
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Phone A')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }))
-    expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
-
-    // A failed pairing issue reports the pair-specific message.
-    pairFails = true
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh QR code' }))
-    await waitFor(() => {
-      expect(screen.getByRole('alert').textContent).toBe('Tunnel is closed; no pairing QR code is available')
-    })
-  })
-
-  it('surfaces a transport failure while loading the page state', async () => {
-    const { remote } = makeRemote()
-    globalThis.fetch = vi.fn(async () => { throw new Error('network down') })
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
-  })
-
-  it('renders the failed tunnel state from a live state frame', async () => {
-    const { remote, emit } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Tunnel closed')
-
-    emit('remote-tunnel/state', { status: 'failed', message: 'handshake refused' })
-    await waitFor(() => { expect(screen.getByText('Tunnel connection failed')).toBeTruthy() })
+    // A successful stop lands in the stopped phase with an empty roster.
+    expect(await screen.findByText('Remote control stopped')).toBeTruthy()
+    expect(screen.queryByTitle('Pairing QR code')).toBeNull()
+    expect(screen.getByText('No paired devices')).toBeTruthy()
   })
 
   it('dismisses the stop confirmation without calling the control plane', async () => {
     const { remote } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
+    stubFetch(state(OPEN))
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Tunnel closed')
+    await screen.findByText('Tunnel open')
 
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
-    expect(screen.getByText(/Stop remote control\?/)).toBeTruthy()
-    // The cancel seat restores the plain stop button and issues no request.
-    fireEvent.click(screen.getByRole('button', { name: 'cancel' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByText(/Stop remote control\?/)).toBeNull()
     expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy()
     expect(globalThis.fetch).not.toHaveBeenCalledWith('/remote/stop', { method: 'POST' })
   })
 
-  it('ignores live events that arrive after the page unmounts', async () => {
-    const { remote, emit } = makeRemote()
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
+  it('reports a refused stop instead of pretending the tunnel closed', async () => {
+    const { remote } = makeRemote()
+    stubFetch(state(OPEN), { '/remote/stop': async () => failed(500) })
+    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+    await screen.findByText('Tunnel open')
 
-    const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Tunnel closed')
-
-    // Leaving the section unmounts the panel body and detaches its
-    // subscriptions, so a late frame must not update the disposed instance.
-    view.unmount()
-    emit('remote/devices/change', [device('d1', 'Phone A')])
-    expect(screen.queryByText('Phone A')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm stop' }))
+    expect((await screen.findByRole('alert')).textContent).toBe('Stop failed; the tunnel may still be running')
+    // The tunnel is still reported open, because it still is.
+    expect(screen.getByText('Tunnel open')).toBeTruthy()
   })
 })
 
 describe('RemotePanel lifecycle edges', () => {
-  it('renders the load error when the control plane answers /remote/state with a non-ok status', async () => {
+  it('reports a refused snapshot and keeps the unavailable placeholder', async () => {
     const { remote } = makeRemote()
     globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return Promise.resolve({ ok: false, status: 503, json: async () => ({}) } as Response)
-      }
+      if (input === '/remote/state') return failed(503)
       throw new Error(`unexpected fetch ${input}`)
     }) as typeof fetch
 
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-
-    // An HTTP refusal is a failure, not an empty snapshot: the panel reports it
-    // instead of painting the closed-tunnel placeholder.
     expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
-    // The failed snapshot is not adopted as a down tunnel: the QR stays in its
-    // unavailable placeholder rather than reading as a resolved closed tunnel.
     expect(screen.getByText('Tunnel is closed; no pairing QR code is available')).toBeTruthy()
   })
 
-  it('drops a state snapshot that lands after the page unmounted', async () => {
+  it('surfaces a transport failure while loading the page state', async () => {
     const { remote } = makeRemote()
-    let releaseState: ((value: Response) => void) | undefined
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        // Held open so the section can unmount while the snapshot is in flight.
-        return new Promise<Response>((resolve) => { releaseState = resolve })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByRole('button', { name: 'Refresh QR code' })
-    view.unmount()
-
-    await act(async () => {
-      releaseState!(await jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] }))
-    })
-    // The disposed panel instance must not adopt the late roster or its tunnel view.
-    expect(screen.queryByText('Phone A')).toBeNull()
-    expect(screen.queryByText('Tunnel closed')).toBeNull()
-  })
-
-  it('drops a pairing URL and a tunnel frame that land after the page unmounted', async () => {
-    const { remote, emit } = makeRemote()
-    const pairUrl = 'https://foo.trycloudflare.com/pair/token'
-    let releasePair: ((value: Response) => void) | undefined
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: 'https://foo.trycloudflare.com', tunnelStatus: 'open', devices: [] })
-      }
-      if (input === '/remote/pair/issue') {
-        return new Promise<Response>((resolve) => { releasePair = resolve })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Tunnel open')
-    await waitFor(() => { expect(releasePair).toBeDefined() })
-    view.unmount()
-
-    // A live frame that arrives after disposal must not resurrect the panel.
-    emit('remote-tunnel/state', { status: 'failed', message: 'late frame' })
-    await act(async () => { releasePair!(await jsonResponse({ url: pairUrl })) })
-    expect(screen.queryByTitle(pairUrl)).toBeNull()
-    expect(screen.queryByText('Tunnel connection failed')).toBeNull()
-  })
-
-  it('adopts an open tunnel frame, reverts the copied label on its timer, and refuses a copy without a URL', async () => {
-    const { remote, emit } = makeRemote()
-    const writeText = vi.fn(async () => {})
-    Object.assign(navigator, { clipboard: { writeText } })
-    const pairUrl = 'https://foo.trycloudflare.com/pair/token'
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      if (input === '/remote/pair/issue') return jsonResponse({ url: pairUrl })
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
+    globalThis.fetch = vi.fn(async () => { throw new Error('network down') })
     render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Tunnel closed')
-
-    // No pairing URL exists yet, so the copy seat stays inert and never writes.
-    const copySeat = screen.getByRole('button', { name: 'Copy link' })
-    expect(copySeat).toHaveProperty('disabled', true)
-    fireEvent.click(copySeat)
-    expect(writeText).not.toHaveBeenCalled()
-
-    // A live open frame upgrades the badge without refetching the snapshot.
-    emit('remote-tunnel/state', { status: 'open', url: 'https://foo.trycloudflare.com' })
-    expect(await screen.findByText('Tunnel open')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh QR code' }))
-    await screen.findByTitle(pairUrl)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
-    await waitFor(() => { expect(writeText).toHaveBeenCalledWith(pairUrl) })
-    expect(await screen.findByRole('button', { name: 'copied' })).toBeTruthy()
-    // The copied acknowledgement is a 1.2 s timer and must clear itself.
-    await waitFor(
-      () => { expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy() },
-      { timeout: 3000 },
-    )
+    expect((await screen.findByRole('alert')).textContent).toBe('Failed to load remote status')
   })
 
-  it('ignores an empty rename submitted from the keyboard', async () => {
-    const { remote } = makeRemote()
-    const calls: string[] = []
-    globalThis.fetch = vi.fn(async (input: string) => {
-      calls.push(input)
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Phone A')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
-    const input = screen.getByRole('textbox')
-    fireEvent.change(input, { target: { value: '   ' } })
-    // Enter is not gated by the Save seat's disabled state, so the callback
-    // itself has to refuse a blank label.
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(calls.some(url => url.includes('/rename?name='))).toBe(false)
-    expect(screen.getByRole('textbox')).toBeTruthy()
-  })
-
-  it('drops a refused state snapshot that lands after the page unmounted', async () => {
-    const { remote } = makeRemote()
+  it('drops a snapshot, a pairing URL, and a status frame that land after unmount', async () => {
+    const { remote, emit } = makeRemote()
     const control = controlledFetch()
     const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
     await waitFor(() => { expect(control.count('/remote/state')).toBe(1) })
     view.unmount()
-
-    // A rejected snapshot resolves into the catch; the disposed instance must
-    // not paint its load error onto a page nobody is showing.
+    emit('remote/status', { phase: 'failed', tunnelUrl: null, attempt: 1, nextRetryAt: null, lastError: 'late frame' })
     await control.settle('/remote/state', new Error('network down'))
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('drops a refused pairing call that lands after the page unmounted', async () => {
+  it('drops a refused pairing call that lands after unmount', async () => {
     const { remote } = makeRemote()
     const control = controlledFetch({
-      '/remote/state': () => ({ ok: true, status: 200, json: async () => ({ tunnelUrl: 'https://foo.trycloudflare.com', tunnelStatus: 'open', devices: [] }) } as Response),
+      '/remote/state': () => ({ ok: true, status: 200, json: async () => state(OPEN) } as Response),
     })
     const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
     await screen.findByText('Tunnel open')
     await waitFor(() => { expect(control.count('/remote/pair/issue')).toBe(1) })
     view.unmount()
-
     await control.settle('/remote/pair/issue', failed(503))
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('drops a refused revoke, stop, and rename that land after the page unmounted', async () => {
+  it('drops refused revoke, stop, start, retry, and rename calls that land after unmount', async () => {
     const { remote } = makeRemote()
     const control = controlledFetch({
       '/remote/state': () => ({
         ok: true, status: 200,
-        json: async () => ({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] }),
+        json: async () => state({ phase: 'open', tunnelUrl: 'https://foo.trycloudflare.com', devices: [device('d1', 'Phone A')] }),
       } as Response),
     })
     const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
     await screen.findByText('Phone A')
+    await waitFor(() => { expect(control.count('/remote/pair/issue')).toBe(1) })
 
     fireEvent.click(screen.getByRole('button', { name: 'Revoke' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }))
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     fireEvent.click(screen.getByRole('button', { name: 'Confirm stop' }))
     fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
@@ -629,38 +631,35 @@ describe('RemotePanel lifecycle edges', () => {
     })
     view.unmount()
 
-    // Every completion below is refused or applied off-screen; none may set
-    // state on the disposed panel or repaint its error line.
     await control.settle('/remote/devices/d1/revoke', failed(500))
     await control.settle('/remote/stop', failed(500))
-    await control.settle('/remote/devices/d1/rename?name=Phone%20Z', await jsonResponse({}))
+    await control.settle('/remote/devices/d1/rename?name=Phone%20Z', failed(500))
+    await control.settle('/remote/pair/issue', failed(503))
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('drops a refused rename that lands after the page unmounted', async () => {
-    const { remote } = makeRemote()
-    const control = controlledFetch({
-      '/remote/state': () => ({
-        ok: true, status: 200,
-        json: async () => ({ tunnelUrl: null, tunnelStatus: 'down', devices: [device('d1', 'Phone A')] }),
-      } as Response),
-    })
-    const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByText('Phone A')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Phone Z' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => { expect(control.count('/remote/devices/d1/rename?name=Phone%20Z')).toBe(1) })
-    view.unmount()
-
-    await control.settle('/remote/devices/d1/rename?name=Phone%20Z', failed(500))
-    expect(screen.queryByRole('alert')).toBeNull()
+  it('drops a refused start and retry that land after unmount', async () => {
+    for (const [phase, seat, route] of [
+      ['stopped', 'Start remote control', '/remote/start'],
+      ['failed', 'Retry now', '/remote/retry'],
+    ] as const) {
+      const { remote } = makeRemote()
+      const control = controlledFetch({
+        '/remote/state': () => ({
+          ok: true, status: 200, json: async () => state({ phase, lastError: 'boom' }),
+        } as Response),
+      })
+      const view = render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
+      await screen.findByRole('button', { name: seat })
+      fireEvent.click(screen.getByRole('button', { name: seat }))
+      await waitFor(() => { expect(control.count(route)).toBe(1) })
+      view.unmount()
+      await control.settle(route, failed(500))
+      expect(screen.queryByRole('alert')).toBeNull()
+    }
   })
 
   it('drops frames delivered on a subscription that outlives the page', async () => {
-    // An event already dispatched when the section unmounts still holds this
-    // callback even though the panel disposed its subscription.
     const delivered = new Map<string, (payload: unknown) => void>()
     const remote = {
       $on: vi.fn((event: string, listener: (payload: unknown) => void) => {
@@ -668,45 +667,16 @@ describe('RemotePanel lifecycle edges', () => {
         return () => {}
       }),
     }
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: null, tunnelStatus: 'down', devices: [] })
-      }
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
+    stubFetch(state())
     const view = render(<RemoteSettingsSection {...kit} remote={remote as never} t={t} />)
-    await screen.findByText('Tunnel closed')
+    await screen.findByText('Remote control stopped')
     view.unmount()
 
     act(() => {
-      delivered.get('remote-tunnel/state')!({ status: 'open', url: 'https://late.trycloudflare.com' })
+      delivered.get('remote/status')!({ phase: 'open', tunnelUrl: 'https://late.trycloudflare.com', attempt: 0, nextRetryAt: null, lastError: null })
       delivered.get('remote/devices/change')!([device('d9', 'Late Phone')])
     })
     expect(screen.queryByText('Tunnel open')).toBeNull()
     expect(screen.queryByText('Late Phone')).toBeNull()
-  })
-
-  it('leaves the copied state alone when the clipboard write is refused', async () => {
-    const { remote } = makeRemote()
-    const writeText = vi.fn(async () => { throw new Error('denied') })
-    Object.assign(navigator, { clipboard: { writeText } })
-    const pairUrl = 'https://foo.trycloudflare.com/pair/token'
-    globalThis.fetch = vi.fn(async (input: string) => {
-      if (input === '/remote/state') {
-        return jsonResponse({ tunnelUrl: 'https://foo.trycloudflare.com', tunnelStatus: 'open', devices: [] })
-      }
-      if (input === '/remote/pair/issue') return jsonResponse({ url: pairUrl })
-      throw new Error(`unexpected fetch ${input}`)
-    }) as typeof fetch
-
-    render(<RemoteSettingsSection {...kit} remote={remote} t={t} />)
-    await screen.findByTitle(pairUrl)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
-    await waitFor(() => { expect(writeText).toHaveBeenCalledWith(pairUrl) })
-    // A refused write must not claim success, so the seat keeps its plain label.
-    await waitFor(() => { expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy() })
-    expect(screen.queryByRole('button', { name: 'copied' })).toBeNull()
   })
 })

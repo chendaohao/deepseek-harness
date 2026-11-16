@@ -3,8 +3,8 @@
  * section that carries the remote-control panel — tunnel status badge, pairing
  * QR, device roster with revocation, and the stop-all action. Data rides the
  * remote-access control plane (`/remote/*` HTTP routes) plus the forwarded
- * `remote/devices/change` and `remote-tunnel/state` events this plugin
- * subscribes to while the section is mounted.
+ * `remote/devices/change` and `remote/status` events this plugin subscribes to
+ * while the section is mounted.
  * Export discipline: packages/client/AGENTS.md — no cross-plugin value
  * imports; `ctx.remote`, `ctx.slots`, and `ctx.locale` are injected peers.
  */
@@ -20,7 +20,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { de, en, es, fr, ja, pt, ru, zh, type RemoteKey } from './locales.ts'
 import { RemoteSettingsSection } from './RemoteSettingsSection.tsx'
-import type { RemoteDeviceRecord, RemoteTunnelState } from './remote-types.ts'
+import type { RemoteDeviceRecord, RemoteStatusEvent } from './remote-types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -31,11 +31,11 @@ declare module '@deepseek-ai/cordis' {
      */
     'remote/devices/change'(devices: RemoteDeviceRecord[]): void
     /**
-     * One tunnel session reported a durable fact: open, ended, or failed.
+     * The tunnel phase changed: started, opened, began retrying, failed, or was stopped.
      * @mode emit
-     * @param state - the tunnel state after the change.
+     * @param status - the phase facts; the pairing URL stays off the bus.
      */
-    'remote-tunnel/state'(state: RemoteTunnelState): void
+    'remote/status'(status: RemoteStatusEvent): void
   }
 }
 
@@ -55,7 +55,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 const NS = 'settings.remote'
 
 export type {
-  RemoteDeviceRecord, RemotePairResponse, RemoteStateResponse, RemoteTunnelState,
+  RemoteDeviceRecord, RemotePairResponse, RemotePhase, RemoteStateResponse, RemoteStatusEvent,
 } from './remote-types.ts'
 export type { RemoteSettingsSectionInjected, RemoteSettingsSectionProps } from './RemoteSettingsSection.tsx'
 export type { RemotePanelProps } from './RemotePanel.tsx'

@@ -8,7 +8,7 @@ kind: "package-reference"
 
 ## 概述
 
-Web GUI 的浏览器侧远程控制表面。「设置」页里的「远程控制」section（`settings.section`）承载面板：隧道状态徽标、一次性配对二维码、带逐设备改名与吊销的已配对设备列表，以及停止全部操作。数据走仅桌面的 remote-access 控制面——`GET /remote/state`、`POST /remote/pair/issue`、`POST /remote/devices/<deviceId>/revoke`、`POST /remote/devices/<deviceId>/rename` 与 `POST /remote/stop`——以及 section 挂载期间转发的 `remote/devices/change` 与 `remote-tunnel/state` 事件。
+Web GUI 的浏览器侧远程控制表面。「设置」页里的「远程控制」section（`settings.section`）承载面板：隧道状态徽标、一次性配对二维码、带逐设备改名与吊销的已配对设备列表，以及停止全部操作。数据走仅桌面的 remote-access 控制面——`GET /remote/state`、`POST /remote/pair/issue`、`POST /remote/start`、`POST /remote/stop`、`POST /remote/retry`、`POST /remote/devices/<deviceId>/revoke` 与 `POST /remote/devices/<deviceId>/rename`——以及 section 挂载期间转发的 `remote/devices/change` 与 `remote/status` 事件。
 
 ## 目录
 

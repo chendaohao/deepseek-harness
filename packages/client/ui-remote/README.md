@@ -8,7 +8,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Browser-side remote-control surface for the Web GUI. A Remote settings page (`settings.section`) carries the panel: tunnel status badge, one-time pairing QR, paired-device roster with per-device rename and revocation, and stop-all. Data rides the desktop-only remote-access control plane — `GET /remote/state`, `POST /remote/pair/issue`, `POST /remote/devices/<deviceId>/revoke`, `POST /remote/devices/<deviceId>/rename`, and `POST /remote/stop` — plus the forwarded `remote/devices/change` and `remote-tunnel/state` events while the page is mounted.
+Browser-side remote-control surface for the Web GUI. A Remote settings page (`settings.section`) carries the panel: tunnel status badge, one-time pairing QR, paired-device roster with per-device rename and revocation, and stop-all. Data rides the desktop-only remote-access control plane — `GET /remote/state`, `POST /remote/pair/issue`, `POST /remote/start`, `POST /remote/stop`, `POST /remote/retry`, `POST /remote/devices/<deviceId>/revoke`, and `POST /remote/devices/<deviceId>/rename` — plus the forwarded `remote/devices/change` and `remote/status` events while the page is mounted.
 
 ## Table of Contents
 

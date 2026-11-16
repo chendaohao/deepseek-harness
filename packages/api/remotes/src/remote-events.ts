@@ -57,7 +57,7 @@ export const API_REMOTE_FORWARDED_EVENTS = [
   { event: 'plugin-manager/install-state', mode: 'emit' },
   { event: 'plugin-manager/update-state', mode: 'emit' },
   { event: 'remote/devices/change', mode: 'emit' },
-  { event: 'remote-tunnel/state', mode: 'emit' },
+  { event: 'remote/status', mode: 'emit' },
   { event: 'plugin-market/changed', mode: 'emit' },
   { event: 'settings/document-updated', mode: 'emit' },
   { event: 'schedule/changed', mode: 'emit' },

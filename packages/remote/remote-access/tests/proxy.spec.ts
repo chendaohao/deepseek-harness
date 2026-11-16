@@ -230,6 +230,37 @@ describe('HTTP relaying', () => {
     }
   })
 
+  it('brackets an IPv6 target literal in the Host header', async () => {
+    const second = createServer((req, res) => { res.writeHead(200); res.end(String(req.headers.host)) })
+    await new Promise<void>((resolve) => { second.listen(0, '::1', resolve) })
+    try {
+      const secondPort = (second.address() as AddressInfo).port
+      await proxy?.close()
+      proxy = await createRemoteProxy({ targetPort: secondPort, targetHost: '::1', policy })
+      const response = await rawRequest(proxy.port, '/', { host: 'fake.tunnel.example' })
+      // `::1:3080` is not an authority; `[::1]:3080` is.
+      expect(response.body).toBe('[::1]:' + String(secondPort))
+    } finally {
+      await new Promise<void>((resolve) => { second.close(() => { resolve() }) })
+    }
+  })
+
+  it('strips an interface zone from the target address', async () => {
+    const second = createServer((req, res) => { res.writeHead(200); res.end(String(req.headers.host)) })
+    await new Promise<void>((resolve) => { second.listen(0, '::1', resolve) })
+    try {
+      const secondPort = (second.address() as AddressInfo).port
+      await proxy?.close()
+      // A zone id names an interface, not address text: no authority can carry
+      // it, and the dial must not try.
+      proxy = await createRemoteProxy({ targetPort: secondPort, targetHost: '::1%lo', policy })
+      const response = await rawRequest(proxy.port, '/', { host: 'fake.tunnel.example' })
+      expect(response.body).toBe('[::1]:' + String(secondPort))
+    } finally {
+      await new Promise<void>((resolve) => { second.close(() => { resolve() }) })
+    }
+  })
+
   it('destroys the response when the policy throws after writing headers', async () => {
     const proxy = await startProxy({
       handlePairing: (_req, res, pathname) => {
@@ -479,6 +510,25 @@ describe('WebSocket relaying', () => {
       })
     })
     await expect(echoed).resolves.toBe('dsh_remote=v2.device')
+  })
+
+  it('stamps the proxied marker on the upstream dial like the HTTP path', async () => {
+    await proxy?.close()
+    proxy = await createRemoteProxy({
+      targetPort: echoPort,
+      policy: { authorize: () => ({ admitted: true }), handlePairing: () => false },
+    })
+    const marker = new Promise<string>((resolve) => {
+      const client = new WebSocket('ws://127.0.0.1:' + String(proxy!.port) + '/api/remote.mux')
+      client.on('open', () => { void sleepMs(150).then(() => { client.send('ping') }) })
+      client.on('message', () => {
+        const value = upgradeRequestHeaders?.['x-dsh-proxied']
+        resolve(typeof value === 'string' ? value : '')
+        client.close()
+      })
+    })
+    // Stream Remote classification must not disagree with the unary HTTP leg.
+    await expect(marker).resolves.toBe('1')
   })
 
   it('cuts an established relayed WebSocket when the device is revoked', async () => {

@@ -1079,6 +1079,7 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   RemoteTunnelSession: 'live tunnel session handle is owned by packages/remote/remote-tunnel/src/index.ts',
   DeviceRecord: 'paired device roster record is owned by packages/remote/remote-access/src/types.ts',
   DeviceView: 'client-facing device view is owned by packages/remote/remote-access/src/types.ts',
+  RemoteStatusBroadcast: 'forwarded tunnel phase payload is owned by packages/remote/remote-access/src/types.ts',
   BeginCommandRequest: 'event-local request contract is owned by packages/client/ui-input-trigger/src/types.ts',
   InsertReferenceRequest: 'event-local request contract is owned by packages/client/ui-input-trigger/src/types.ts',
   ConsumeTokenRequest: 'event-local request contract is owned by packages/client/ui-input-trigger/src/types.ts',
