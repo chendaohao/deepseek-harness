@@ -47,7 +47,7 @@ import {
 } from './worker-route-state.ts'
 
 export const name = 'tool-subagent'
-export const inject = ['tools', 'subagents', 'systemPrompt', 'sessionProjections', 'sessions']
+export const inject = ['tools', 'subagents', 'systemPrompt']
 
 // Definition identity keeps shared guidance scoped to the actual visible tools,
 // including scoped overrides and independently loaded tool registries.
@@ -200,7 +200,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   const modelSelectionEnabled = config.modelSelection === true
   // Awaiting registers the marker before any child is announced to this row.
-  const subagentWorkerRouteHandle = await ctx.sessionProjections.register(subagentWorkerRouteProjectionDefinition)
+  // The projection registry is a Crew-composition companion, not a hard
+  // dependency: minimal harnesses mount none, and a row without
+  // `routeSettingsNamespace` never reads the handle. A row that needs it and
+  // finds none fails loud at the registry resolution below.
+  const subagentWorkerRouteHandle = await ctx.get('sessionProjections')?.register(subagentWorkerRouteProjectionDefinition)
 
   // Resolve the row's routes through the shared registry, so several role rows
   // can compose side by side without fighting over one service name. The
@@ -248,6 +252,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // listener runs first would route a planner or reviewer child to the worker
     // route. The weak set below only dedupes repeated announcements of the
     // same child to this row.
+    if (subagentWorkerRouteHandle === undefined) {
+      throw new Error('tool-subagent: the worker-route projection registry is not mounted; mount the session-projection registry beside this row')
+    }
     if (subagentWorkerRouteMark(subagentWorkerRouteHandle, child.session) !== config.routeSettingsNamespace) return
     if (workerRouteSelectionInstalled.has(child)) return
     workerRouteSelectionInstalled.add(child)
@@ -263,7 +270,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
      */
     const currentRoute = (): SubagentWorkerRouteSettings | undefined => {
       const parentId = child.session.header.parentSession
-      const parent = parentId === undefined ? undefined : ctx.sessions.get(parentId)
+      const parent = parentId === undefined ? undefined : ctx.get('sessions')?.get(parentId)
       if (parent !== undefined) return routeConfig.forSession(parent) ?? routeConfig.current()
       return child.model.current() === undefined ? routeConfig.current() : undefined
     }
@@ -500,6 +507,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           /* v8 ignore next -- a composition without the Agent registry has no local child to route */
           const child = ctx.get('agents')?.get(started.childId)
           if (child !== undefined) {
+            if (subagentWorkerRouteHandle === undefined) {
+              throw new Error('tool-subagent: the worker-route projection registry is not mounted; mount the session-projection registry beside this row')
+            }
             recordSubagentWorkerRoute(subagentWorkerRouteHandle, child.session, config.routeSettingsNamespace)
             installWorkerRouteSelection(workerRouteConfig, child)
           }
