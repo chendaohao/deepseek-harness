@@ -3,6 +3,7 @@ import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import { mountWorkingDirectoryFixture } from '../../subagent/tests/working-directory-fixture.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -48,7 +49,7 @@ describe('requestedAgentOptions', () => {
   it('requires a complete explicit route for an effort override', () => {
     // An effort without provider and model has no route to resolve against:
     // the caller names all three or none (upstream's explicit-route contract).
-    expect(() => requestedAgentOptions(undefined, { reasoning_effort: 'low' }, true, undefined, PARENT))
+    expect(() => requestedAgentOptions(undefined, { reasoning_effort: 'low' }, true, undefined, PARENT, false))
       .toThrow('child LLM `reasoning_effort` requires both `provider` and `model`')
   })
 
@@ -57,7 +58,7 @@ describe('requestedAgentOptions', () => {
 
     // A recorded Session policy admits the new route; the named effort rides it.
     expect(requestedAgentOptions(configured, { provider: 'alpha', model: 'other-model', reasoning_effort: 'low' }, true,
-      { routes: [{ provider: 'alpha', model: 'other-model' }] }, PARENT))
+      { routes: [{ provider: 'alpha', model: 'other-model' }] }, PARENT, false))
       .toEqual({ provider: 'alpha', model: 'other-model', reasoningEffort: ReasoningEffortId('low'), maxTokens: 321 })
   })
 })

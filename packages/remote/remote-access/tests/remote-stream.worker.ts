@@ -264,6 +264,7 @@ export async function measure(variant: Variant): Promise<RemoteStreamSample> {
     // interval sits past any plausible run.
     heartbeatIntervalMs: 600_000,
     streamInboxBytes: 8 * 1024 * 1024,
+    streamOutboxBytes: 8 * 1024 * 1024,
     compression: variant.gateway === 'deflate',
   })
 

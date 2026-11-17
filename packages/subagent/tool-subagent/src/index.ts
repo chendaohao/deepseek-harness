@@ -45,7 +45,6 @@ import {
   subagentWorkerRouteMark,
   subagentWorkerRouteProjectionDefinition,
 } from './worker-route-state.ts'
-import { subagentModelSelectionProjectionDefinition } from './model-selection-state.ts'
 
 export const name = 'tool-subagent'
 export const inject = ['tools', 'subagents', 'systemPrompt', 'sessionProjections', 'sessions']
@@ -200,9 +199,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const toolName = config.toolName ?? 'subagent'
 
   const modelSelectionEnabled = config.modelSelection === true
-  // Registered (and awaited) for its side effect: the projection definition
-  // publishes this row's durable policy-reader state before any child runs.
-  await ctx.sessionProjections.register(subagentModelSelectionProjectionDefinition)
   // Awaiting registers the marker before any child is announced to this row.
   const subagentWorkerRouteHandle = await ctx.sessionProjections.register(subagentWorkerRouteProjectionDefinition)
 

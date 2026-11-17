@@ -1014,7 +1014,7 @@ describe('sendSession submission echo', () => {
       input: hub,
       blocks: new ComposerBlockRegistry(),
       presetGate: () => gate,
-      maxConcurrentFileUploads: 2,
+      maxConcurrentFileUploads: createSnapshotStore<number | undefined>(2),
     })
     await fiber.await()
     const root = runtime.ctx.get('conversation') as ConversationController
