@@ -1,14 +1,11 @@
-/**
- * Host WebSocket owner for multiplexed Typert Remote streams. Each socket's
- * streams open under that socket's own upgrade request facts.
- */
+/** Host WebSocket owner for multiplexed Typert Remote streams. */
 
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { factsFrom, runWithRequestFacts } from '@deepseek-ai/dsh-client-connection'
 import { Deque } from '@deepseek-ai/dsh-deque'
 import { RemoteError, remoteErrorOf, type PeerScope, type RemoteUplinkWindow } from '@deepseek-ai/dsh-typert-protocol'
 import WebSocket, { WebSocketServer, type RawData } from 'ws'
+import { factsFrom, runWithRequestFacts } from '@deepseek-ai/dsh-client-connection'
 import {
   parseRemoteStreamClientMessage,
   type RemoteStreamClientMessage,
@@ -100,13 +97,10 @@ export class RemoteStreamMuxServer {
     this.streamInboxBytes = options.streamInboxBytes
     this.streamOutboxBytes = options.streamOutboxBytes
     this.compression = options.compression
-    // `ws` reads its own `threshold` option only when a `*_no_context_takeover`
-    // parameter was negotiated, so under the default context takeover the mux
-    // decides per frame in send(). Context takeover keeps one 32 KB dictionary
-    // across frames, which is what makes a history-bearing opening frame
-    // compress well; no window option here changes that.
     this.server = new WebSocketServer({
       noServer: true,
+      // `ws` ignores its own `threshold` option while context takeover is
+      // enabled, so the mux decides per frame in send().
       perMessageDeflate: options.compression
         ? {
           threshold: 0,
@@ -120,23 +114,20 @@ export class RemoteStreamMuxServer {
   /**
    * Upgrade one admitted request and begin serving its logical streams. Every
    * stream the socket opens speaks for the Peer admitted at upgrade, and the
-   * socket closes when that Peer's scope is disposed. A stream outlives its
-   * upgrade request's async context, so each open re-installs this request's
-   * per-request facts; the facts are captured per socket and never shared with
-   * another socket on the route.
+   * socket closes when that Peer's scope is disposed.
    * @param req - authenticated HTTP upgrade request.
    * @param socket - carrier socket transferred to the WebSocket server.
    * @param head - bytes already read after the HTTP upgrade headers.
    * @param peer - Peer the upgrade was admitted as.
    */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, peer: PeerScope): void {
-    const facts = factsFrom(req)
     this.server.handleUpgrade(req, socket, head, (websocket) => {
       const release = bindPeer(websocket, peer)
       if (release === undefined) return
       const alive = (): void => { this.missedHeartbeats.set(websocket, 0) }
       alive()
       this.startHeartbeat()
+      const facts = factsFrom(req)
       const bound: BoundStreamOpener = (endpoint, payload, uplink, control, window) =>
         runWithRequestFacts(facts, () => this.open(endpoint, payload, uplink, peer, control, window))
       const connection = new RemoteStreamMuxConnection(
@@ -421,12 +412,7 @@ class RemoteStreamMuxConnection {
         reject(new Error('api gateway: Remote stream socket is closed'))
         return
       }
-      // Sample before send(): bytes already queued mean this frame waits behind
-      // them, so its completion required the peer to take data. Reading after
-      // send() would also count the frame's own bytes, and per-message deflate
-      // defers the encoding of every frame into that queue, which would make
-      // each downlink write look like evidence of a live peer.
-      const queued = this.socket.bufferedAmount > 0
+      let queued = false
       this.socket.send(text, {
         compress: this.compression && text.length >= 1024,
       }, (error) => {
@@ -438,6 +424,11 @@ class RemoteStreamMuxConnection {
         if (queued) this.alive()
         resolve()
       })
+      // Read after send(): buffered bytes mean the write did not complete at
+      // once, so its completion counts as peer activity. For a compressed frame
+      // the buffered bytes include ws's deflate queue, not just the TCP send
+      // buffer.
+      queued = this.socket.bufferedAmount > 0
     }))
     this.writes = delivery.catch(() => undefined)
     return delivery

@@ -159,7 +159,7 @@ class FeedService extends TypertRemoteService {
   async *swallow(signal: AbortSignal): RemoteStream<string, string> {
     try {
       for await (const item of this.invocation().uplink<string>()) yield item
-    } catch (_uplinkFailed) {
+    } catch {
       // The fixture keeps yielding after the rejected item on purpose.
     }
     yield 'swallowed'
@@ -432,11 +432,10 @@ describe('Typert Remote streams', () => {
     expect(() => { startup.commit() }).not.toThrow()
   })
 
-  it('validates the WebSocket heartbeat timer range, the stream inbox and outbox bounds, the compression mode, and the liveness deadline', () => {
+  it('validates the WebSocket heartbeat timer range, the stream inbox bound, the compression mode, and the liveness deadline', () => {
     const DEFAULTS = {
       websocketHeartbeatIntervalMs: 2_000,
       streamInboxBytes: 262_144,
-      streamOutboxBytes: 1_048_576,
       websocketCompression: 'deflate',
       muxLivenessTimeoutMs: 45_000,
       muxProbeTimeoutMs: 5_000,
@@ -451,11 +450,6 @@ describe('Typert Remote streams', () => {
       .toEqual({ ...DEFAULTS, muxLivenessTimeoutMs: 0 })
     expect(TypertGatewayService.Config({ muxProbeTimeoutMs: 0 }))
       .toEqual({ ...DEFAULTS, muxProbeTimeoutMs: 0 })
-    expect(TypertGatewayService.Config({ streamOutboxBytes: 1 }))
-      .toEqual({ ...DEFAULTS, streamOutboxBytes: 1 })
-    for (const streamOutboxBytes of [0, 1.5]) {
-      expect(() => TypertGatewayService.Config({ streamOutboxBytes })).toThrow()
-    }
     for (const websocketHeartbeatIntervalMs of [0, 1.5, MAX_TIMER_DELAY_MS + 1]) {
       expect(() => TypertGatewayService.Config({ websocketHeartbeatIntervalMs })).toThrow()
     }

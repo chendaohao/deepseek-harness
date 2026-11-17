@@ -340,7 +340,7 @@ async function closeRemoteStreamIterator<Item>(
 ): Promise<void> {
   try {
     await iterator.return?.()
-  } catch (_iteratorReturnFailed) {
+  } catch {
     // The disposed logical stream has no remaining consumer for cancellation failures.
   }
 }
