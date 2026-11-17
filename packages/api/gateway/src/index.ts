@@ -152,6 +152,7 @@ const DEFAULT_STREAM_INBOX_BYTES = 262_144
 const DEFAULT_MUX_LIVENESS_TIMEOUT_MS = 45_000
 /** Downlink window that decides whether a requested health probe succeeds. */
 const DEFAULT_MUX_PROBE_TIMEOUT_MS = 5_000
+const DEFAULT_STREAM_OUTBOX_BYTES = 1_048_576
 const EMPTY_ASYNC_ITERABLE: AsyncIterable<never> = {
   [Symbol.asyncIterator]: () => ({ next: () => Promise.resolve({ value: undefined, done: true }) }),
 }
@@ -179,6 +180,11 @@ export interface Config {
    * @default 5000
    */
   readonly muxProbeTimeoutMs?: number
+  /**
+   * Encoded downlink bytes one WebSocket connection may have queued and unwritten before every logical stream on it
+   * pauses reading its source. Items leave in the order their streams produced them. @default 1048576
+   */
+  readonly streamOutboxBytes?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
   readonly websocketCompression?: 'none' | 'deflate'
 }
@@ -188,6 +194,7 @@ interface ResolvedConfig extends Config {
   readonly streamInboxBytes: number
   readonly muxLivenessTimeoutMs: number
   readonly muxProbeTimeoutMs: number
+  readonly streamOutboxBytes: number
   readonly websocketCompression: 'none' | 'deflate'
 }
 
@@ -242,6 +249,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
       .default(DEFAULT_MUX_LIVENESS_TIMEOUT_MS),
     muxProbeTimeoutMs: z.number().step(1).min(0).max(MAX_TIMER_DELAY_MS)
       .default(DEFAULT_MUX_PROBE_TIMEOUT_MS),
+    streamOutboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_OUTBOX_BYTES),
     websocketCompression: z.union([z.const('none'), z.const('deflate')]).default('deflate'),
   })
 
@@ -304,6 +312,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
           {
             heartbeatIntervalMs: resolved.websocketHeartbeatIntervalMs,
             streamInboxBytes: resolved.streamInboxBytes,
+            streamOutboxBytes: resolved.streamOutboxBytes,
             compression: resolved.websocketCompression === 'deflate',
           },
         )

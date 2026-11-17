@@ -9,43 +9,19 @@
   ],
   "references": [
     {
-      "path": "../../util/text-search"
-    },
-    {
-      "path": "../../api/session-controller/tsconfig.client.json"
-    },
-    {
-      "path": "../ui-session-status/tsconfig.client.json"
-    },
-    {
-      "path": "../../preset/agent-preset-registry"
-    },
-    {
-      "path": "../../api/workspace-controller/tsconfig.client.json"
+      "path": "../../../vendor/cordis"
     },
     {
       "path": "../../api/remote-access/tsconfig.client.json"
     },
     {
-      "path": "../locale/tsconfig.client.json"
-    },
-    {
-      "path": "../../../vendor/cordis"
-    },
-    {
-      "path": "../ui-slots"
-    },
-    {
-      "path": "../ui-primitives"
-    },
-    {
-      "path": "../connection/tsconfig.client.json"
-    },
-    {
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
-      "path": "../store"
+      "path": "../../api/session-controller/tsconfig.client.json"
+    },
+    {
+      "path": "../../api/workspace-controller/tsconfig.client.json"
     },
     {
       "path": "../../core/agent"
@@ -54,28 +30,19 @@
       "path": "../../core/session"
     },
     {
-      "path": "../../subagent/subagent"
+      "path": "../../jobs/jobs"
     },
     {
-      "path": "../../jobs/jobs"
+      "path": "../../preset/agent-preset-registry"
     },
     {
       "path": "../../schedule/schedule"
     },
     {
-      "path": "../ui-sidebar"
+      "path": "../../subagent/subagent"
     },
     {
-      "path": "../ui-conversation/tsconfig.client.json"
-    },
-    {
-      "path": "../ui-layout"
-    },
-    {
-      "path": "../ui-renderer"
-    },
-    {
-      "path": "../ui-session/tsconfig.client.json"
+      "path": "../../util/text-search"
     },
     {
       "path": "../../util/values"
@@ -84,13 +51,52 @@
       "path": "../../util/workspace-path"
     },
     {
-      "path": "../shortcuts/tsconfig.client.json"
+      "path": "../connection/tsconfig.client.json"
+    },
+    {
+      "path": "../locale/tsconfig.client.json"
     },
     {
       "path": "../product-analytics/tsconfig.client.json"
     },
     {
+      "path": "../shortcuts/tsconfig.client.json"
+    },
+    {
+      "path": "../store"
+    },
+    {
       "path": "../ui-context-menu"
+    },
+    {
+      "path": "../ui-conversation/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-layout"
+    },
+    {
+      "path": "../ui-primitives"
+    },
+    {
+      "path": "../ui-renderer"
+    },
+    {
+      "path": "../ui-session-status/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-session/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-sidebar"
+    },
+    {
+      "path": "../ui-slots"
+    },
+    {
+      "path": "./tsconfig.client.json"
+    },
+    {
+      "path": "./tsconfig.host.json"
     }
   ]
 }

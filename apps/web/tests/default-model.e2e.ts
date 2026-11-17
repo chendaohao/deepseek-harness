@@ -166,7 +166,7 @@ describe('web e2e: an unstarted composer model switch is the default for later s
     }
   })
 
-  it('keeps command popup search borders transparent in both palettes', async () => {
+  it('keeps command popup searches borderless in both palettes', async () => {
     const composer = page.locator('[data-composer-input]').first()
     await page.getByRole('button', { name: '添加文件或调用指令', exact: true }).click()
     const commandMenuBounds = await page.locator('[data-trigger-menu]').boundingBox()
@@ -196,14 +196,15 @@ describe('web e2e: an unstarted composer model switch is the default for later s
         try {
           return [false, true].map((dark) => {
             body.toggleAttribute('data-ds-dark-theme', dark)
-            return getComputedStyle(input).borderColor
+            const style = getComputedStyle(input)
+            return { width: style.borderWidth, style: style.borderStyle }
           })
         } finally {
           if (previousTheme === null) body.removeAttribute('data-ds-dark-theme')
           else body.setAttribute('data-ds-dark-theme', previousTheme)
         }
       })
-      expect(borders).toEqual(['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)'])
+      expect(borders).toEqual([{ width: '0px', style: 'none' }, { width: '0px', style: 'none' }])
     } finally {
       await search.press('Escape')
       await composer.fill('')

@@ -17,6 +17,7 @@ import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { markdownLabels } from '../markdown-labels.ts'
 import { BranchChip } from './BranchChip.tsx'
 import { TurnNavigator } from './TurnNavigator.tsx'
+import { ChatAside } from './ChatAside.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
@@ -251,6 +252,7 @@ export function ChatView({
           t={t}
         />
       )}
+      <ChatAside renderSlot={renderSlot} />
       <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}>
         <div ref={scroll.listRef} className={css.scroll}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
@@ -323,7 +325,7 @@ export function ChatView({
                 aria-label={t('chat.toBottom')}
                 onClick={scroll.returnToBottom}
               >
-                <IconChevronDownOutlineRegular />
+                <IconChevronDownOutlineRegular size={16} />
               </button>
             )}
           </div>
