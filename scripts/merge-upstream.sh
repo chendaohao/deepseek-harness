@@ -29,6 +29,10 @@ set -euo pipefail
 #   packages/preset/agent-preset/skills/cordis-composition-reference/references/packages.md,
 #   pnpm-lock.yaml, tsconfig.base.json (alias block re-injected, see below).
 #
+# --finish also runs scripts/align-fork-versions.ts: upstream's release bump cannot
+# rewrite the fork packages it has never contained, so they keep the previous
+# version line and drift again on every merge.
+#
 # A generator that renders a document's whole text owns all three pair files
 # (English, Chinese, pairing record) — `gen-config-catalog`, `gen-module-graph`,
 # and `gen-persistence-catalog` each do — so those resolve to the ref's side
@@ -319,6 +323,19 @@ done <<'EOF'
 "@deepseek-ai/dsh-crew/formation"
 EOF
 
+# Upstream's release bump rewrites the manifests it ships, so a fork package added
+# under packages/ keeps the previous version line and drifts again on every upstream
+# release. Both drift gates run in upstream's pull-request checks, which a fork
+# merging upstream directly never reaches, so the merge repairs the drift itself.
+# A manifest upstream owns already carries the root version here, so this rewrites
+# only fork packages and never conflicts with the merge ref's side.
+echo "merge-upstream: align fork package versions"
+if ! align_report=$(node scripts/align-fork-versions.ts 2>&1); then
+  die "could not align fork package versions:
+$align_report"
+fi
+echo "$align_report" | sed 's/^/  /' >&2
+
 git add -u
 
 # Regeneration may legitimately create new files (a first-time generated
@@ -337,8 +354,46 @@ else
   echo "$pairing_report" | head -20 | sed 's/^/  /' >&2
 fi
 
+# The generator loop above stages whatever each generator wrote, and a later
+# generator can invalidate an earlier one's output (a manifest, catalog, or
+# graph the next one reads). Nothing above re-reads the staged result, so the
+# merged tree could be committed inconsistent — the drift then surfaced as
+# separate regeneration commits after the merge. Re-read it here instead: each
+# `--check` compares the committed artifact against a fresh generation, which is
+# the same comparison `doc-sync` runs, without its documentation build and
+# typecheck. Failures die rather than warn; an inconsistent tree is a broken
+# merge, not a note.
+echo "merge-upstream: verify the staged generated artifacts"
+artifact_gates=(
+  verify-tsconfig-paths
+  verify-cordis-catalog
+  verify-cordis-inspect-catalog
+  verify-client-catalog
+  verify-tool-catalog
+  verify-config-catalog
+  verify-persistence-catalog
+  verify-plugin-packages
+  verify-module-graph
+  verify-doc-graphs
+)
+for gate in "${artifact_gates[@]}"; do
+  printf '  %-30s ' "$gate"
+  if gate_report=$(pnpm run --silent "$gate" 2>&1); then
+    echo "ok"
+  else
+    echo "drifted"
+    echo "$gate_report" | head -20 | sed 's/^/    /' >&2
+    die "$gate reports a generated artifact that does not match the merged source; rerun the generator and rerun --finish"
+  fi
+done
+
+echo "merge-upstream: verify the released manifest versions"
+version_report=$(node scripts/verify-version-sync.ts 2>&1) || die "the released manifests are not synchronized:
+$version_report"
+echo "  $version_report"
+
 version=$(git show "$REF":package.json | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1)
 branch=$(git branch --show-current)
 echo
-echo "merge-upstream: regeneration complete and staged. Review, then conclude the merge with:"
+echo "merge-upstream: regeneration complete, verified, and staged. Review, then conclude the merge with:"
 echo "  git commit -m \"merge: upstream master (dsh ${version:-<version>}) into $branch\""

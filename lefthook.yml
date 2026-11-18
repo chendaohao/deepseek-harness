@@ -31,6 +31,12 @@ pre-commit:
     - name: vendor manifest guard
       run: scripts/check-vendor-manifest.sh
 
+    # A conflicted merge concludes through `pre-commit`; an unconflicted one
+    # through `pre-merge-commit`. Both pass their hook name, which tells the
+    # script how to recognize the merge.
+    - name: fork manifest versions (merge only)
+      run: node_modules/.bin/tsx scripts/pre-commit-merge-versions.ts pre-commit
+
 pre-merge-commit:
   jobs:
     - name: translation pairing (staged records)
@@ -42,6 +48,10 @@ pre-merge-commit:
     - name: archived agent notes
       glob: '.agents/notes/archived/**'
       run: node_modules/.bin/tsx scripts/verify-archived-agent-notes.ts
+
+    # Git runs this hook only to conclude a merge it resolved by itself.
+    - name: fork manifest versions (merge only)
+      run: node_modules/.bin/tsx scripts/pre-commit-merge-versions.ts pre-merge-commit
 
 pre-push:
   jobs:
