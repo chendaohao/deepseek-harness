@@ -199,7 +199,7 @@ describe('web e2e: Crew session header route recovery', () => {
       await dialog.getByLabel('Reasoning effort', { exact: true }).selectOption(REPLACEMENT_ROUTE.reasoningEffort)
       expect(await save.isEnabled()).toBe(true)
       await page.route('**/api/crewFormation/replaceRole', async (route) => {
-        replacementRequested.resolve()
+        replacementRequested.resolve(undefined)
         await releaseReplacement.promise
         await route.continue()
       }, { times: 1 })
@@ -213,7 +213,7 @@ describe('web e2e: Crew session header route recovery', () => {
         expect(await dialog.getByLabel(label, { exact: true }).isDisabled()).toBe(true)
       }
       expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true)
-      releaseReplacement.resolve()
+      releaseReplacement.resolve(undefined)
       await dialog.waitFor({ state: 'detached' })
 
       await chip.click()
@@ -228,7 +228,7 @@ describe('web e2e: Crew session header route recovery', () => {
       ])
       expect(tripwire.pageErrors).toEqual([])
     } finally {
-      releaseReplacement.resolve()
+      releaseReplacement.resolve(undefined)
       try {
         if (page !== undefined) {
           await page.unroute('**/api/crewFormation/replaceRole').catch(() => undefined)
@@ -269,7 +269,7 @@ describe('web e2e: Crew session header route recovery', () => {
       expect(await confirm.isEnabled()).toBe(true)
       expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true)
       await page.route('**/api/crewFormation/confirmRoleRoute', async (route) => {
-        confirmationRequested.resolve()
+        confirmationRequested.resolve(undefined)
         await releaseConfirmation.promise
         await route.continue()
       }, { times: 1 })
@@ -283,7 +283,7 @@ describe('web e2e: Crew session header route recovery', () => {
       expect(await dialog.getByRole('button', { name: 'Cancel', exact: true }).last().isDisabled()).toBe(true)
       expect(await dialog.getByLabel('Role to change', { exact: true }).isDisabled()).toBe(true)
       expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true)
-      releaseConfirmation.resolve()
+      releaseConfirmation.resolve(undefined)
       await dialog.waitFor({ state: 'detached' })
 
       await page.getByRole('img', { name: DEFAULTS_LABEL, exact: true }).waitFor()
@@ -295,7 +295,7 @@ describe('web e2e: Crew session header route recovery', () => {
       ])
       expect(tripwire.pageErrors).toEqual([])
     } finally {
-      releaseConfirmation.resolve()
+      releaseConfirmation.resolve(undefined)
       try {
         if (page !== undefined) {
           await page.unroute('**/api/crewFormation/confirmRoleRoute').catch(() => undefined)
