@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-preset-tool-mask",
   "description": "Preset-scoped mask over the host global tool catalog: a role preset sees only the tools its declaration keeps",
-  "version": "0.2.2-rc.1",
+  "version": "0.2.2-rc.4",
   "publishConfig": {
     "access": "public"
   },
