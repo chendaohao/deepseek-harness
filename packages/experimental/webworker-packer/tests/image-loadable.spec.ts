@@ -151,9 +151,9 @@ const archive = async (): Promise<Uint8Array> =>
     expect(result.packages.has(SUBJECT)).toBe(true)
     expect(result.missing).toEqual([])
     // Third-party runtime JavaScript ships as published files inside the
-    // image (the current webserver closure: schemastery's own deps), not as
-    // bundled code.
-    expect(Object.hasOwn(result.files, 'node_modules/js-yaml/dist/js-yaml.mjs')).toBe(true)
+    // image (the leaf closure pulls the loader's YAML parser), not as bundled
+    // code.
+    expect(Object.hasOwn(result.files, 'node_modules/yaml/browser/dist/index.js')).toBe(true)
     expect(Object.hasOwn(result.files, 'node_modules/@standard-schema/spec/package.json')).toBe(true)
   })
 

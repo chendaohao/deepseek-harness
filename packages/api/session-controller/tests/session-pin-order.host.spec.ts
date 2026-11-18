@@ -33,7 +33,7 @@ describe('session list pin ordering', () => {
   it('sorts pinned rows first by pin time, then unpinned rows by recency', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
-    installSessionReadTestServices(ctx)
+    await installSessionReadTestServices(ctx)
     const metas = [
       header('older-pinned', 100),
       header('newer-pinned', 200),
@@ -102,7 +102,7 @@ describe('session list pin ordering', () => {
   it('orders unpinned rows behind pinned ones, ties below, and a pin without a time last', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
-    installSessionReadTestServices(ctx)
+    await installSessionReadTestServices(ctx)
     const metas = [
       header('unpinned-old', 100),
       header('pinned-new', 500),

@@ -27,6 +27,7 @@ import type { SubagentProvider } from '@deepseek-ai/dsh-subagent'
 // plugin registers resolves without a runtime dependency on the implementation.
 import type {} from '@deepseek-ai/dsh-settings'
 import {
+  delegationModelRequest,
   hasConfiguredLlmSelection,
   hasDelegationModelRequest,
   preflightChildLlmRoute,
@@ -35,6 +36,8 @@ import {
 import type { DelegationModelRequest, PreflightedChildRoute } from './model-selection.ts'
 import { registerListSubagentModels } from './list-models.ts'
 import { SubagentPresetSelection, type PresetSelectionConfig, type PresetSelectionRequest } from './preset-selection.ts'
+// Retains the released Session event declaration in emitted declarations.
+import './model-selection-state.ts'
 import type {} from './model-selection-settings.ts'
 import type { SubagentRouteResolution, SubagentWorkerRouteSettings } from './worker-route-settings.ts'
 import {
@@ -42,13 +45,9 @@ import {
   subagentWorkerRouteMark,
   subagentWorkerRouteProjectionDefinition,
 } from './worker-route-state.ts'
-import {
-  subagentModelSelectionProjectionDefinition,
-  subagentModelSelectionPolicy,
-} from './model-selection-state.ts'
 
 export const name = 'tool-subagent'
-export const inject = ['tools', 'subagents', 'systemPrompt', 'sessionProjections', 'sessions']
+export const inject = ['tools', 'subagents', 'systemPrompt']
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -93,8 +92,8 @@ export interface Config extends PresetSelectionConfig {
   toolName?: string
   /**
    * Expose optional child `provider`, `model`, and `reasoning_effort` fields.
-   * Requires provider `agentOptions` support. Execution enforces the Session
-   * policy, or restricts explicit selection to the current parent route.
+   * Requires provider `agentOptions` support. Each call enforces the current
+   * Host setting, or restricts explicit selection to the current parent route.
    */
   modelSelection?: boolean
   /**
@@ -214,7 +213,6 @@ const workerRouteSelectionInstalled = new WeakSet<Agent>()
  * The owning composition shares its registrations across Agents; child startup resolves the selected preset.
  * @param ctx - Context that owns the registrations.
  * @param config - delegation-tool configuration.
- * @returns when the plugin is ready.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   for (const field of ['persona', 'toolFilter']) {
@@ -233,9 +231,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const toolName = config.toolName ?? 'subagent'
 
   const modelSelectionEnabled = config.modelSelection === true
-  const subagentModelSelectionProjectionHandle = await ctx.sessionProjections.register(subagentModelSelectionProjectionDefinition)
   // Awaiting registers the marker before any child is announced to this row.
-  const subagentWorkerRouteHandle = await ctx.sessionProjections.register(subagentWorkerRouteProjectionDefinition)
+  // The projection registry is a Crew-composition companion, not a hard
+  // dependency: minimal harnesses mount none, and a row without
+  // `routeSettingsNamespace` never reads the handle. A row that needs it and
+  // finds none fails loud at the registry resolution below.
+  const subagentWorkerRouteHandle = await ctx.get('sessionProjections')?.register(subagentWorkerRouteProjectionDefinition)
 
   // Resolve the row's routes through the shared registry, so several role rows
   // can compose side by side without fighting over one service name. The
@@ -283,6 +284,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // listener runs first would route a planner or reviewer child to the worker
     // route. The weak set below only dedupes repeated announcements of the
     // same child to this row.
+    if (subagentWorkerRouteHandle === undefined) {
+      throw new Error('tool-subagent: the worker-route projection registry is not mounted; mount the session-projection registry beside this row')
+    }
     if (subagentWorkerRouteMark(subagentWorkerRouteHandle, child.session) !== config.routeSettingsNamespace) return
     if (workerRouteSelectionInstalled.has(child)) return
     workerRouteSelectionInstalled.add(child)
@@ -298,7 +302,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
      */
     const currentRoute = (): SubagentWorkerRouteSettings | undefined => {
       const parentId = child.session.header.parentSession
-      const parent = parentId === undefined ? undefined : ctx.sessions.get(parentId)
+      const parent = parentId === undefined ? undefined : ctx.get('sessions')?.get(parentId)
       if (parent !== undefined) return routeConfig.forSession(parent) ?? routeConfig.current()
       return child.model.current() === undefined ? routeConfig.current() : undefined
     }
@@ -335,7 +339,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // carries is what selects it here; this serial dispatch precedes its prompt.
     ctx.on('agent/created', ({ agent }) => { installWorkerRouteSelection(routeConfig, agent) })
   }
-
   const assertSubagentProviderConfiguration = (subagentProvider: SubagentProvider): void => {
     presets.assertProvider(subagentProvider)
     if (ctx.subagents.resolveMaxDepth(config.maxDepth) !== undefined && !subagentProvider.capabilities.depthLimit) {
@@ -364,7 +367,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const initialProvider = ctx.subagents.getProvider(config.provider)
   if (initialProvider !== undefined) assertSubagentProviderConfiguration(initialProvider)
 
-  if (config.modelDiscovery === true) registerListSubagentModels(ctx, subagentModelSelectionProjectionHandle)
+  if (config.modelDiscovery === true) registerListSubagentModels(ctx)
 
   // Load order and HMR replacement can change provider availability while
   // this fiber remains active.
@@ -373,9 +376,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     assertSubagentProviderConfiguration(subagentProvider)
     const wording = providerWording(subagentProvider.inheritsParentContext)
     const providerRouteDefaults = subagentProvider.agentRouteDefaults
-    const selectionDescription = providerRouteDefaults !== undefined
-      ? ' Omit `provider`, `model`, and `reasoning_effort` to use child defaults, falling back to this backend\'s route defaults.'
-      : ' Omit `provider`, `model`, and `reasoning_effort` to use child defaults, falling back to compatible parent values.'
+    const defaultRoute = providerRouteDefaults !== undefined || hasConfiguredLlmSelection(config.agentOptions)
+      ? 'the default model configured for this tool'
+      : 'your current model and reasoning effort'
+    // Discovery visibility is per Agent; only a same-instance owner is known to exist at mount.
+    const providerSource = config.modelDiscovery === true ? ' Use a provider id listed by `list_subagent_models`.' : ''
     const definition = defineTool({
       name: toolName,
       description: wording.description
@@ -384,15 +389,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         + (subagentProvider.prepareContinuable !== undefined
           ? ' Use `send_message` to steer it while running or continue its conversation after it finishes.'
           : ' This backend does not accept follow-up messages.')
-        + (modelSelectionEnabled ? selectionDescription : '')
         + (modelSelectionEnabled && subagentProvider.inheritsParentContext
           ? ' Changing the route can prevent provider-side reuse of the inherited conversation prefix.'
           : ''),
       parameters: {
-        cwd: {
-          type: 'string',
-          description: 'Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent.',
-        },
         description: {
           type: 'string',
           required: true,
@@ -419,7 +419,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         ...modelSelectionEnabled ? {
           provider: {
             type: 'string' as const,
-            description: 'Child LLM provider id; requires `model`.',
+            description: 'LLM provider id for the subagent; requires `model`. Set only when the task needs a different model; '
+              + `omit \`provider\`, \`model\`, and \`reasoning_effort\` to run the subagent on ${defaultRoute}.${providerSource}`,
           },
           model: {
             type: 'string' as const,
@@ -427,7 +428,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           },
           reasoning_effort: {
             type: 'string' as const,
-            description: 'Reasoning effort id; requires `provider` and `model`. Omit to use the selected model\'s default, even when it matches the parent or configured route.',
+            description: 'Reasoning effort id; requires `provider` and `model`. Omit to use that model\'s default effort.',
           },
         } : {},
       },
@@ -451,10 +452,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           throw new ToolContextUnavailableError('subagent tool requires a calling agent (exec.agent was undefined)')
         }
 
-        const routes = subagentModelSelectionPolicy(subagentModelSelectionProjectionHandle, parent.session)
-        const modelSelectionPolicy = routes === undefined ? undefined : { routes }
         const agentPreset = presets.resolve(args as PresetSelectionRequest)
-        const modelRequest = args as DelegationModelRequest
+        const modelRequest = delegationModelRequest(args as DelegationModelRequest)
+        const routes = modelSelectionEnabled && hasDelegationModelRequest(modelRequest)
+          ? ctx.get('subagentModelSelection')?.allowedRoutes()
+          : undefined
+        const modelSelectionPolicy = routes === undefined ? undefined : { routes }
         const parentOptions = parentAgentOptionsForDelegation(parent)
         // Read per call, never captured at apply: a settings write reaches the
         // next delegation in this process without rebuilding the definition.
@@ -485,6 +488,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           modelSelectionEnabled,
           modelSelectionPolicy,
           parentOptions,
+          ctx.tools.get('list_subagent_models', parent, exec.toolSet) !== undefined,
         )
         // The setting owns this child's route unless the call named one: an
         // explicit per-call route or effort keeps the route it created.
@@ -514,7 +518,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         exec.signal.throwIfAborted()
         const maxDepth = ctx.subagents.resolveMaxDepth(config.maxDepth)
         const request = {
-          ...args.cwd === undefined ? {} : { cwd: args.cwd },
           prompt: [{ type: 'text', text: args.prompt }] as ContentBlock[],
           parent,
           ...agentPreset === undefined ? {} : { agentPreset },
@@ -539,6 +542,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           /* v8 ignore next -- a composition without the Agent registry has no local child to route */
           const child = ctx.get('agents')?.get(started.childId)
           if (child !== undefined) {
+            if (subagentWorkerRouteHandle === undefined) {
+              throw new Error('tool-subagent: the worker-route projection registry is not mounted; mount the session-projection registry beside this row')
+            }
             recordSubagentWorkerRoute(subagentWorkerRouteHandle, child.session, config.routeSettingsNamespace)
             installWorkerRouteSelection(workerRouteConfig, child)
           }

@@ -186,6 +186,7 @@ export interface Config {
 interface ResolvedConfig extends Config {
   readonly websocketHeartbeatIntervalMs: number
   readonly streamInboxBytes: number
+  readonly streamOutboxBytes: number
   readonly muxLivenessTimeoutMs: number
   readonly muxProbeTimeoutMs: number
   readonly websocketCompression: 'none' | 'deflate'
@@ -304,6 +305,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
           {
             heartbeatIntervalMs: resolved.websocketHeartbeatIntervalMs,
             streamInboxBytes: resolved.streamInboxBytes,
+            streamOutboxBytes: resolved.streamOutboxBytes,
             compression: resolved.websocketCompression === 'deflate',
           },
         )

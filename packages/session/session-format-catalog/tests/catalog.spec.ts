@@ -99,8 +99,8 @@ describe('first-party Session format catalog', () => {
     // released inventory instead of landing on this list: `developer/message`,
     // `working-directory/change`, and `subagent/worker-route` are introduced
     // by the current format, `session/pin` is the abandoned type the
-    // v3-to-v4 edge drops, and the fork-owned job and notify-hooks events are
-    // appended by plugins the released inventory predates.
+    // v3-to-v4 edge drops, and the fork-owned job, notify-hooks, crew, and
+    // Team events are appended by plugins the released inventory predates.
     const currentFormatIntroduced = new Set([
       'developer/message',
       'working-directory/change',
@@ -111,6 +111,8 @@ describe('first-party Session format catalog', () => {
     // inventory predates them and they carry no cross-format references.
     const forkOwned = new Set([
       'crew/route-replaced',
+      'crew/route-confirmed',
+      'crew/route-failed',
       'crew/routes-selected',
       'crew/run-budget-exceeded',
       'job/registered',
@@ -118,6 +120,7 @@ describe('first-party Session format catalog', () => {
       'notify-hooks/summary-request',
       'notify-hooks/summary-result',
       'team/mode',
+      'workspace-root/change',
     ])
     expect(
       [...KNOWN_SESSION_EVENT_TYPES].filter(type => (

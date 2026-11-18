@@ -482,7 +482,7 @@
   flex: 0 0 auto;
   width: 12px;
   height: 12px;
-  color: var(--dsw-alias-menu-icon);
+  color: var(--dsw-alias-label-tertiary);
 }
 
 /* Placement is the component's own: the portaled card sets an inline left

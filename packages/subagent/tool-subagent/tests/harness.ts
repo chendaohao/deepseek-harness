@@ -69,9 +69,11 @@ export async function setup(toolConfig: SetupConfig, mockConfig: Partial<mock.Co
       sessionId: brandString<SessionId>(`model-selection-setup-${++setupAgentCounter}`),
       ...parentAgentOptions !== undefined ? { agentOptions: parentAgentOptions } : {},
       setup: async (agentCtx) => {
-        const fiber = agentCtx.inject(tool.inject, (runtimeCtx) => {
-          return tool.apply(runtimeCtx, { ...config, modelSelection: true, modelDiscovery: true })
-        })
+        // apply is async (it awaits the worker-route projection registration).
+        // The injected factory's returned promise settles the fiber, so a
+        // rejected apply rejects setup() like a synchronous throw did.
+        const fiber = agentCtx.inject(tool.inject, runtimeCtx =>
+          tool.apply(runtimeCtx, { ...config, modelSelection: true, modelDiscovery: true }))
         await fiber.await()
       },
     })

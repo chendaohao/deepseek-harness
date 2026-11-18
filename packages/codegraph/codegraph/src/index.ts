@@ -166,6 +166,8 @@ export function apply(ctx: Context, config: Config): void {
       closeTimeoutMs: 5000,
       expandTemplates: false,
       failOnStartupError: false,
+      toolLoading: 'eager',
+      catalogDescriptionMaxLength: 160,
     }
     const handle = startConnection(ctx, stdioConfig, resolveReconnectPolicy(undefined, 'codegraph'), new McpStatusCell(() => {}))
     connection = handle

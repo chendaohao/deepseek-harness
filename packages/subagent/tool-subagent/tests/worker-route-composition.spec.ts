@@ -146,8 +146,11 @@ async function runSpawnedDelegation(ctx: Context, parent: Agent, toolName: strin
 }
 
 describe('worker-route runtime dependencies', () => {
-  it('declares the live Session registry used by child route installation', () => {
-    expect(tool.inject).toContain('sessions')
+  it('resolves the live Session registry used by child route installation lazily', () => {
+    // `sessions` is an optional companion of the worker-route composition; a
+    // minimal harness mounts none, so the read goes through ctx.get instead
+    // of a declared injection that would hold the plugin PENDING.
+    expect(tool.inject).not.toContain('sessions')
   })
 })
 
