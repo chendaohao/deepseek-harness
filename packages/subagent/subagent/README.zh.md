@@ -128,11 +128,17 @@ kind: "package-reference"
 
 管理器预留子级身份与容量，创建本地 Agent 或外部执行，并接受初始任务。本地 Agent 活动和待处理输入结束后，管理器在最终 Session flush 后重新验证活动状态并关闭准入。本地与外部 activation 都在句柄清理、容量归还及结算通知结束后交付结果。宿主在 subagent 树根上等待仍在推进的成员及其清理，包括失败的执行；有停放输入的空闲成员继续驻留，但不延迟宿主完成。普通成员不等待后代。关闭准入并释放句柄可防止迟到工作进入已释放的 Agent。父级投递仅在创建者仍在线时于结算后发送通知；调用方投递由等待中的工作流收集。Headless 宿主交替等待 `agent.whenIdle()` 与 `waitForTreeWork(agent)`，直至没有子级工作，且父级在检查子级期间保持空闲、Session 序号不变，让完成通知可驱动父级生成最终答案。本地 Agent 因工厂卸载而释放时，管理器在 Agent 停稳并离开注册表后结算其 Activation。如果关闭失败时仍有待处理输入，原本为 `completed` 的结果改为报告 `error`，并保留已经生成的输出。
 
-当驻留 Activation 结算时，管理器会在 parent 自身的轮次流中告知该 child 的直接 parent。若进程在投递前死亡，parent 日志中不会留下通知；因此 Agent 恢复（`agent/created` 且 source 为 `resume`）时，管理器会对账其持久化目录：每个非驻留、且持久化 epoch 已结束但没有对应结算通知的可继续 child 都会补投一条——账目从 child 自身日志折叠而来，未关闭的轮次或无人认领的后续输入按已停止处理，绝不按已完成处理。
+当驻留 Activation 结算时，管理器会在 parent 自身的轮次流中告知该 child 的直接 parent。若进程在投递前死亡，parent 日志中不会留下通知；因此 Agent 恢复（`agent/created` 且 source 为 `resume`）时，管理器会对账其持久化目录：每个非驻留、且持久化 epoch 已结束但没有对应结算通知的可继续 child 都会补投一条，账目从 child 自身日志折叠而来。折叠只读该 epoch——扫描在前一个 `session/end-seed` 边界处截止，因此上一轮已接受的结构化结果不会被当作本轮结果重报一次。未关闭的轮次按已停止处理，绝不按已完成处理。后续 `turn/start` 会清除此前的待处理输入标记并接管这些输入；到 epoch 结束时仍未运行的输入会把原本干净的结局改成 `aborted`，而记账 turn 中已记录的失败（包括 `QUOTA`）优先于未运行输入，仍保持 `error`。已记录的输出上限、取消或拒绝也同样保留各自结局。
+
+冷对账通过原生 `request/header` 中的 `structured_output` 工具识别结构化运行，或通过纯 PTC 系统提示词中的 `STRUCTURED_OUTPUT_INSTRUCTION` 识别。干净 `completed` 的运行若没有已接受的捕获，会与实时捕获一样变为 `error`。原生捕获要求自身结果成功；PTC 捕获按 turn、step 与 `parentCallId` 关联，并且只有外层 `run_code` 结果成功提交后才计入。
 
 本地 Agent 发生失败且后续没有成功提交 `turn/end` 时，会在所拥有的后代结束后以 `error` 结算。未认领的输入不会使该失败 activation 一直驻留，失败轮次回填到队列的输入同样不会：最后一笔已提交轮次以错误结束的 epoch 会直接结算，不再等待队列中的遗留输入。后续成功提交的轮次结束记录会取代实时失败，提供恢复后的结果。
 
 本地创建成功后，无论结果交付给谁，都会向父 Session 追加 `subagent/catalog` 事实。外部创建仅在使用 `delivery: 'parent'` 时追加目录事实；调用方拥有的外部执行保留调用方自己的成员记录。外部条目以 `mode: 'external'` 标记没有本地 Session 的子级。目录仅在创建时记录一次成员关系，不携带执行状态。完整结果交给调用方或父级完成通知。投影排除继承事实。直接列表读取一个父级投影，因此已完成的本地工作流子级仍可被发现、打开或继续。Catalog 载荷 v0 记录本地模式，v1 还接受未知模式，v2 记录外部执行，v3 为可继续和外部条目增加子级名称。本地创建和父级投递的外部创建写入 v3，读取器支持全部四个版本。`subagentCatalog` 投影状态版本保持为 6：复用无名检查点，后缀回放追加具名事实，不重新回放检查点前缀，也不回填历史名称。历史迁移在 descriptor 不可用时根据可读子 header 追加 v1 `subagent/catalog`。其 `mode: 'unknown'` 投影让子会话保持可见，但不表示支持继续执行；已有完整条目仍具有权威性。
+
+结算 source 在展示诊断之外记录可选的结构化 `failure`、`agentPreset`、`modelRoute`、`structured`、`toolNames` 与 `attemptedToolNames` 字段。恢复策略读取这些字段，而不是解析通知文本；即使省略收尾文本，结构化结果仍然可用。历史通知与外部提供方可能省略这些字段。
+
+`toolNames` 按首次结果顺序列出非错误结果；`attemptedToolNames` 按首次记录顺序列出工具体可能已运行的调用，包括失败、取消、结果未知与没有结果的调用。只有 `INVALID_ARGS`、`TOOL_NOT_STARTED`、`ABORTED_BEFORE_DISPATCH`、`APPROVAL_REJECTED`、`APPROVAL_CANCELLED` 与 `APPROVAL_UNAVAILABLE` 能将调用作为明确的派发前失败排除。实时与对账恢复的通知都保留这两个列表。PTC 模式下嵌套调用记录为 `tool/ptc-dispatch` 而非 `tool/result`，两种载体都贡献工具名。
 
 <a id="restoring-child-composition"></a>
 ### 恢复子级组装
@@ -172,7 +178,6 @@ kind: "package-reference"
 <a id="model-experience"></a>
 ## 模型体验
 
-<a id="settlement-notice"></a>
 ### 结算通知
 
 #### 模型看到什么

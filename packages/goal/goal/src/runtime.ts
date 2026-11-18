@@ -27,3 +27,20 @@ export class GoalError extends HarnessError {
     this.name = 'GoalError'
   }
 }
+
+/**
+ * Completion refused by a `goal/pre-complete` policy listener. The attached
+ * identity is the policy's own, so a caller can route on the refusal without
+ * parsing prose; the class name exists to tell a policy veto apart from the
+ * domain's own transition rejections.
+ */
+export class GoalCompletionRejected extends HarnessError {
+  /**
+   * @param message - the refusing listener's explanation.
+   * @param info - policy-owned failure name and stable code.
+   */
+  constructor(message: string, info: { readonly name: string; readonly code: string }) {
+    super(message, info.code)
+    this.name = info.name
+  }
+}

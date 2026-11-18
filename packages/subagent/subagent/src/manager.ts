@@ -25,7 +25,8 @@ import {
 } from './child-agent.ts'
 import type { ChildComposition, DelegatedPolicyOverrides } from './child-agent.ts'
 import { createAgentMessage, createSettlementMessage, withResultDeliveryGuidance } from './continuation-messages.ts'
-import { coldSettlementTerminal, settlementNoticeCovers } from './settlement-reconciliation.ts'
+import type { SubagentSettlementAttribution, SubagentSettlementModelRoute } from './continuation-messages.ts'
+import { coldSettlementTerminal, finalColdEpoch, settlementNoticeCovers } from './settlement-reconciliation.ts'
 import { appendUnattendedMessage, reportUnattendedHandoff } from './unattended-store.ts'
 import { installSubagentArchiveAdmission } from './archive-admission.ts'
 import { foldSubagentDescriptor, snapshotSubagentDescriptor } from './descriptor.ts'
@@ -134,6 +135,42 @@ type SettlementAttempt =
 /** Render only the safe outer message from execution or teardown failures. */
 function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'unknown teardown failure'
+}
+
+/**
+ * Read the model route from a child's latest committed request.
+ * @param events - child-owned events available to a live or reconciled settlement.
+ * @returns provider, model, and explicit effort, or undefined before the first committed request.
+ */
+function settlementModelRoute(events: readonly SessionEvent[]): SubagentSettlementModelRoute | undefined {
+  const header = events.findLast(event => event.type === 'request/header')
+  if (header?.type !== 'request/header') return undefined
+  const config = header.data.header.config
+  return {
+    provider: config.provider,
+    model: config.model,
+    ...config.reasoningEffort === undefined ? {} : { reasoningEffort: config.reasoningEffort },
+  }
+}
+
+/**
+ * Attribute a live settlement to the child's durable preset and latest request route.
+ * @param activation - settled local or external execution.
+ * @returns locally available composition facts; external executions contribute none.
+ */
+function liveSettlementAttribution(activation: Activation): SubagentSettlementAttribution {
+  const child = activationAgent(activation)
+  if (child === undefined) return {}
+  const config = child.session.requestHeader()?.config
+  const modelRoute: SubagentSettlementModelRoute | undefined = config === undefined ? undefined : {
+    provider: config.provider,
+    model: config.model,
+    ...config.reasoningEffort === undefined ? {} : { reasoningEffort: config.reasoningEffort },
+  }
+  return {
+    ...child.session.header.agentPreset === undefined ? {} : { agentPreset: child.session.header.agentPreset },
+    ...modelRoute === undefined ? {} : { modelRoute },
+  }
 }
 
 /** Own subagent requests and the resources of every live activation. */
@@ -1179,14 +1216,22 @@ export class SubagentManager {
         continue
       }
       using child = childObs
-      const events = child.events.slice(child.inheritedEventCount)
-      const terminal = coldSettlementTerminal(events)
-      // A terminal account exists only for a non-empty suffix, so folding the
-      // suffix yields the closing event time a covering notice has to reach.
+      // Only the final residency epoch can still owe a notice: an earlier one
+      // settled while its own Activation was live, and re-folding its events
+      // would re-deliver that account — including its accepted structured
+      // result — under a fresh parent seq.
+      const epoch = finalColdEpoch(child.events.slice(child.inheritedEventCount))
+      const terminal = coldSettlementTerminal(epoch)
+      // A terminal account exists only for a non-empty epoch, so folding the
+      // epoch yields the closing event time a covering notice has to reach.
       if (terminal === undefined) continue
-      const childLastEventTime = events.reduce((_, event) => event.time, 0)
+      const childLastEventTime = epoch.reduce((_, event) => event.time, 0)
       if (settlementNoticeCovers(parentEvents, entry.id, childLastEventTime)) continue
-      this.notifyReconciledSettlement(entry.id, parent, terminal)
+      const modelRoute = settlementModelRoute(epoch)
+      this.notifyReconciledSettlement(entry.id, parent, terminal, {
+        ...child.header.agentPreset === undefined ? {} : { agentPreset: child.header.agentPreset },
+        ...modelRoute === undefined ? {} : { modelRoute },
+      })
     }
   }
 
@@ -1197,8 +1242,14 @@ export class SubagentManager {
    * @param childId - durable child the account names.
    * @param parent - live resumed parent receiving the account.
    * @param terminal - account folded from the child's persisted log.
+   * @param attribution - durable child preset and route from the same observed cut.
    */
-  notifyReconciledSettlement(childId: SessionId, parent: Agent, terminal: ActivationTerminal): void {
+  notifyReconciledSettlement(
+    childId: SessionId,
+    parent: Agent,
+    terminal: ActivationTerminal,
+    attribution: SubagentSettlementAttribution,
+  ): void {
     try {
       const message = createSettlementMessage(
         childId,
@@ -1212,9 +1263,15 @@ export class SubagentManager {
           output: terminal.output ?? [],
           stopReason: terminal.stopReason,
           ...terminal.diagnostic === undefined ? {} : { diagnostic: terminal.diagnostic },
+          ...terminal.failure === undefined ? {} : { failure: terminal.failure },
+          ...terminal.structured === undefined ? {} : { structured: terminal.structured },
+          ...terminal.toolNames === undefined ? {} : { toolNames: terminal.toolNames },
+          ...terminal.attemptedToolNames === undefined ? {} : { attemptedToolNames: terminal.attemptedToolNames },
           ...terminal.abortCause === undefined ? {} : { abortCause: terminal.abortCause },
         },
         true,
+        false,
+        attribution,
       )
       this.sendWaking(parent, message, parent.status === 'idle' ? 'queue' : 'steer')
     } catch (error: unknown) {
@@ -1228,6 +1285,12 @@ export class SubagentManager {
   /** Deliver the captured execution result to the durable direct parent after cleanup. */
   private notifySettlement(activation: Activation, terminal: SubagentResult): void {
     if (!activation.accepted || activation.delivery === 'caller') return
+    const attribution = liveSettlementAttribution(activation)
+    const message = createSettlementMessage(
+      activation.childId, agentAddress(activation.path, activation.childId), terminal,
+      activation.kind === 'local', activation.kind === 'local' && activation.omitClosingText,
+      attribution,
+    )
     const parentId = activation.ancestors.at(-1) as SessionId
     const parent = this.ctx.agents.get(parentId)
     if (parent === undefined || this.rootOf(parent) !== activation.root) {
@@ -1235,14 +1298,7 @@ export class SubagentManager {
       // its child is gone; no parent-side cancel or teardown can retract it.
       // The account is stored rather than dropped, so the resumed parent reads
       // it as the newest entry of its own log.
-      void this.storeSettlement(
-        parentId,
-        createSettlementMessage(
-          activation.childId, agentAddress(activation.path, activation.childId), terminal,
-          activationAgent(activation) !== undefined,
-          activation.kind === 'local' && activation.omitClosingText,
-        ),
-      )
+      void this.storeSettlement(parentId, message)
       return
     }
     try {
@@ -1250,20 +1306,9 @@ export class SubagentManager {
       // spends a model request nothing reads. The durable account is still the
       // parent's to read on resume, so only the live delivery is skipped.
       if (parent.ctx.fiber.state !== FiberState.ACTIVE) {
-        void this.storeSettlement(
-          parentId,
-          createSettlementMessage(
-            activation.childId, agentAddress(activation.path, activation.childId), terminal,
-            activationAgent(activation) !== undefined,
-            activation.kind === 'local' && activation.omitClosingText,
-          ),
-        )
+        void this.storeSettlement(parentId, message)
         return
       }
-      const message = createSettlementMessage(
-        activation.childId, agentAddress(activation.path, activation.childId), terminal,
-        activation.kind === 'local', activation.kind === 'local' && activation.omitClosingText,
-      )
       if (this.closingTeardownFor(parent) !== undefined) {
         parent.inject(message)
         return

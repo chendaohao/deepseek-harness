@@ -319,6 +319,21 @@ export function apply(ctx: ClientContext): void {
           return { ok: false, message: error instanceof Error ? error.message : String(error) }
         }
       },
+      confirmCrewRoleRoute: async (role) => {
+        const formation = ctx.get('remote.crewFormation') as ClientRemote['crewFormation'] | undefined
+        if (formation === undefined || sessionId === undefined) {
+          return { ok: false, message: ctx.locale.bind('settings.agentPreset')('crewRoutesUnavailableHint') }
+        }
+        try {
+          const result = await formation.confirmRoleRoute(sessionId, role)
+          if (!result.ok) return { ok: false, message: result.error.message }
+          // Confirmation clears the block without retrying the failed child.
+          await routes.load(sessionId)
+          return { ok: true }
+        } catch (error: unknown) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) }
+        }
+      },
     })
 
     const labelInjected = (sessionId: SessionId): AgentPresetLabelInjected => {

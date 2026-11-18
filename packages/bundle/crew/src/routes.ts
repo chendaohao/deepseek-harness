@@ -64,6 +64,20 @@ declare module '@deepseek-ai/dsh-session/types' {
       /** The route that role now uses. */
       route: CrewRoleRoute
     }
+    /**
+     * Records that a role's current route was re-confirmed as usable after a
+     * terminal failure, without naming a replacement route.
+     *
+     * A session that recorded no combination has no per-role route to replace,
+     * so its only recovery action is this explicit confirmation that the role's
+     * own default route may be used again — for example once a quota window has
+     * reopened. Log-only: it carries no `surfaceOp` and never enters model
+     * history.
+     */
+    'crew/route-confirmed': {
+      /** Role whose current route is confirmed usable again. */
+      role: CrewRole
+    }
   }
 }
 
@@ -183,4 +197,16 @@ export function recordCrewRoutes(session: Session, selection: CrewRouteSelection
  */
 export function replaceCrewRoleRoute(session: Session, role: CrewRole, route: CrewRoleRoute): void {
   session.append('crew/route-replaced', { role, route: { ...route } })
+}
+
+/**
+ * Confirm one role's current route as usable again after a terminal failure.
+ *
+ * This clears the role's recovery block without recording a route, which is the
+ * only recovery a session that recorded no combination can express.
+ * @param session - crew session whose role recovery is confirmed.
+ * @param role - role whose current route is confirmed.
+ */
+export function confirmCrewRoleRoute(session: Session, role: CrewRole): void {
+  session.append('crew/route-confirmed', { role })
 }

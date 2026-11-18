@@ -12,6 +12,8 @@
 
 import { fileURLToPath } from 'node:url'
 import { loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import { assertObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it } from 'vitest'
 
 const PATCH_PATH = fileURLToPath(new URL('../cordis.patch.yml', import.meta.url))
@@ -20,6 +22,7 @@ const PATCH_PATH = fileURLToPath(new URL('../cordis.patch.yml', import.meta.url)
 interface EntryConfig {
   prefix?: string
   roleDescription?: string
+  outputSchema?: ObjectJsonSchema
   plugins?: PatchRow[]
 }
 
@@ -83,12 +86,16 @@ describe('crew model-visible persona rules', () => {
   })
 
   it('freezes the reviewer rule text verbatim', () => {
-    expect(reviewer).toContain(
-      'Round cap (hard requirement): a batch gets at most three re-audits on the same acceptance criteria; there is no fourth round on those criteria. '
-      + 'When substance still fails after the third re-audit, close FAIL with every unresolved item in the report — never PASS. '
-      + 'Only the commander moves past that verdict: by revising criteria it can show were wrong and reopening as a new task with a fresh audit, '
-      + 'or by handing the remaining risk to the user.',
-    )
+    expect(reviewer).toContain('Submit the same verdict and report path through `structured_output` when finishing.')
+  })
+
+  it('uses a supported structured-output schema for reviewer delivery results', () => {
+    const delegation = configOf(rows, 'preset-crew').plugins?.find(plugin => plugin.id === 'delegation')
+    const children = delegation?.config
+    if (!Array.isArray(children)) throw new Error('reviewer delegation group is missing')
+    const schema = configOf(children, 'tool-subagent-reviewer').outputSchema
+    if (schema === undefined) throw new Error('reviewer outputSchema is missing')
+    expect(() => { assertObjectJsonSchema(schema) }).not.toThrow()
   })
 
   it('no longer carries the old forced-PASS and backlog-downgrade wording', () => {
@@ -141,6 +148,7 @@ describe('crew model-visible persona rules', () => {
       'Bind the audit to the acceptance criteria, final diff, implementation report, and verification artifacts.',
     )
     expect(commander).toContain('A user-requested local checkpoint commit may proceed')
+    expect(commander).toContain('For an active same-session goal, close it through `update_goal` only after the delivery PASS')
   })
 
   it('leaves the planner tool description purpose-only', () => {

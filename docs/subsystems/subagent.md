@@ -209,6 +209,23 @@ interface AgentMessageSource {
 ```
 
 ```ts type-equiv
+/** Model route used by the child's latest committed request, when one exists. */
+interface SubagentSettlementModelRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string | undefined
+}
+```
+
+```ts type-equiv
+/** Child composition facts that let recovery policies attribute a settlement. */
+interface SubagentSettlementAttribution {
+  readonly agentPreset?: string | undefined
+  readonly modelRoute?: SubagentSettlementModelRoute | undefined
+}
+```
+
+```ts type-equiv
 /**
  * Durable attribution for the runtime's own account of a continuable child
  * settling. Deliberately a different kind from
@@ -226,6 +243,18 @@ interface SubagentSettledMessageSource {
   readonly stopReason?: SubagentResult['stopReason']
   /** Session id of the child that settled. */
   readonly senderSessionId: SessionId
+  /** Preset recorded on the child's Session; absent on historical or external notices. */
+  readonly agentPreset?: string | undefined
+  /** Model route of the child's latest committed request; absent when no request committed. */
+  readonly modelRoute?: SubagentSettlementModelRoute | undefined
+  /** Structured model-request failure; absent on historical notices and non-model failures. */
+  readonly failure?: LlmFailure | undefined
+  /** Structured child result; absent on historical notices and unstructured runs. */
+  readonly structured?: JsonValue | undefined
+  /** Tool names with a non-error result in the epoch, unique in first-result order. */
+  readonly toolNames?: string[] | undefined
+  /** Tool names whose bodies may have run, excluding explicit pre-dispatch failures. */
+  readonly attemptedToolNames?: readonly string[] | undefined
 }
 ```
 
@@ -285,6 +314,13 @@ interface SubagentResult {
    * schema-agnostic.
    */
   readonly structured?: unknown
+  /** Tool names with a non-error result in the epoch, unique in first-result order. */
+  readonly toolNames?: string[] | undefined
+  /**
+   * Tool names whose bodies may have run, including failed and unresolved calls,
+   * unique in first-recorded order. Explicit pre-dispatch failures are omitted.
+   */
+  readonly attemptedToolNames?: string[] | undefined
   /**
    * Provider-authored, non-assistant failure detail for a non-`completed`
    * result. Providers keep this text free of tool inputs, file contents,
@@ -292,6 +328,11 @@ interface SubagentResult {
    * to 4096 UTF-8 bytes. Consumers present it separately from {@link output}.
    */
   readonly diagnostic?: string
+  /**
+   * Structured model-request failure behind {@link diagnostic}, when the child
+   * recorded one. Recovery policies read this field instead of parsing display text.
+   */
+  readonly failure?: LlmFailure
   /**
    * Who cancelled the last consumed turn, when {@link stopReason} is
    * `aborted`. A person typing into the child's own session and a delegating
@@ -432,6 +473,8 @@ type SubagentDescendantListEntry = SubagentListEntry & {
 ```
 
 
+<a id="the-terminal-result-subagentresult"></a>
+
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -502,6 +545,29 @@ viewOf(session: Session): CrewSessionView
  * @returns the route the session now records for that role.
  */
 @Remote('replaceRole') async replaceRole( agent: Agent, role: CrewRole, route: CrewRoleRoute, signal: AbortSignal, ): Promise<CrewRoleRoute>
+
+/**
+ * Confirm a role's existing route as usable again, clearing its recovery block
+ * without naming a replacement.
+ *
+ * A session that recorded no combination has no per-role route to replace, so
+ * {@link replaceRole} cannot run for it; this is the one recovery action such
+ * a session has. It is also the way any session acknowledges that a failed
+ * route may be used again once its cause is gone — a reopened quota window,
+ * for example — which a replacement cannot express because the route stays the
+ * same one.
+ *
+ * The confirmation carries role identity only. It writes no route, so the
+ * route cannot go stale; what a caller could get wrong is acting on a failure
+ * that has since been superseded, and the failure-sequence compare-and-set
+ * below rejects exactly that. No delegation is retried here; the caller
+ * decides whether to resume the settled child.
+ * @param agent - live Agent whose role recovery is confirmed.
+ * @param role - role being confirmed.
+ * @param signal - carrier cancellation, owning the call until it lands.
+ * @returns the route the role now uses, so the caller can show what it confirmed.
+ */
+@Remote('confirmRoleRoute') async confirmRoleRoute( agent: Agent, role: CrewRole, signal: AbortSignal, ): Promise<CrewRoleRoute>
 ```
 
 Types: [Agent](core.md) · [Session](session.md)
@@ -797,6 +863,29 @@ Types: [Scoped](scope.md)
 
 Source: [`packages/subagent/subagent/src/index.ts`](../../packages/subagent/subagent/src/index.ts)
 
+<a id="subagentmaterialized--emit"></a>
+
+#### `subagent/materialized` — emit
+
+One delegation returned from activation after the manager committed the child's catalog entry. This process-local edge correlates the exact tool execution with the published child; `subagent/start` also covers cold resumes and cannot provide that correlation.
+
+```ts cordis-catalog
+/**
+ * One delegation returned from activation after the manager committed the
+ * child's catalog entry. This process-local edge correlates the exact tool
+ * execution with the published child; `subagent/start` also covers cold
+ * resumes and cannot provide that correlation.
+ * @param token - token of the executing delegation call.
+ * @param childId - published child Session identity.
+ * @mode emit
+ */
+'subagent/materialized'(token: ToolExecutionToken, childId: SessionId): void
+```
+
+Types: [SessionId](core.md) · [ToolExecutionToken](tools.md)
+
+Source: [`packages/subagent/tool-subagent/src/index.ts`](../../packages/subagent/tool-subagent/src/index.ts)
+
 <a id="subagentprovider-added--emit"></a>
 
 #### `subagent/provider-added` — emit
@@ -830,6 +919,32 @@ A provider left the registry. Accepted runs remain holder-owned.
 ```
 
 Source: [`packages/subagent/subagent/src/index.ts`](../../packages/subagent/subagent/src/index.ts)
+
+<a id="subagentroute-preflighted--emit"></a>
+
+#### `subagent/route-preflighted` — emit
+
+One delegation resolved its exact child route and the adapter's preflight then accepted or rejected it, before any child exists. A policy plugin correlating a later failure with the route that produced it reads this instead of re-deriving the route from settings, which a concurrent edit can already have moved. Keyed by the execution's own token, never by the model-supplied call id: two callers may reuse an id within one step. No event is emitted when resolution fails before adapter preflight runs.
+
+```ts cordis-catalog
+/**
+ * One delegation resolved its exact child route and the adapter's preflight
+ * then accepted or rejected it, before any child exists. A policy plugin
+ * correlating a later failure with the route that produced it reads this
+ * instead of re-deriving the route from settings, which a concurrent edit
+ * can already have moved. Keyed by the execution's own token, never by the
+ * model-supplied call id: two callers may reuse an id within one step.
+ * No event is emitted when resolution fails before adapter preflight runs.
+ * @param token - token of the executing delegation call.
+ * @param route - exact provider, model, and effort the preflight attempted.
+ * @mode emit
+ */
+'subagent/route-preflighted'(token: ToolExecutionToken, route: PreflightedChildRoute): void
+```
+
+Types: [ToolExecutionToken](tools.md)
+
+Source: [`packages/subagent/tool-subagent/src/index.ts`](../../packages/subagent/tool-subagent/src/index.ts)
 
 <a id="subagentstart--emit"></a>
 

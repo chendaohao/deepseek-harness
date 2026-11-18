@@ -20,7 +20,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ClientRemote } from '@deepseek-ai/dsh-api-remotes/client'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { CrewRoleRouteView } from '@deepseek-ai/dsh-crew/types'
+import type { CrewRole, CrewRoleRouteView } from '@deepseek-ai/dsh-crew/types'
 
 /** What the header label can say about one session's recorded combination. */
 export type CrewRoutesState =
@@ -33,9 +33,18 @@ export type CrewRoutesState =
     readonly presetName: string | null
     /** Every role's recorded route, in the formation's role order. */
     readonly routes: readonly CrewRoleRouteView[]
+    /** Roles that need explicit route recovery before further work. */
+    readonly recoveryRequired: readonly CrewRole[]
   }
   /** The session recorded no combination, so its roles run their own defaults. */
-  | { readonly status: 'ready-without-routes' }
+  | {
+    readonly status: 'ready-without-routes'
+    /**
+     * Roles whose own default route still needs an explicit confirmation.
+     * Absent on a reading produced before the Host reported recovery state.
+     */
+    readonly recoveryRequired?: readonly CrewRole[] | undefined
+  }
   /** This deployment mounts no crew formation, so there is nothing to read. */
   | { readonly status: 'unavailable' }
   /** The Host refused or failed the read; its message is what the label reports. */
@@ -89,15 +98,27 @@ export class CrewRoutesViewController {
     // A retry reads again from scratch, so the failure it replaces stops
     // showing before the answer arrives.
     this.publish(generation, LOADING)
-    const result = await formation.view(sessionId)
+    const result = await formation.view(sessionId).catch((error: unknown) => {
+      this.publish(generation, {
+        status: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      })
+      return undefined
+    })
+    if (result === undefined) return
     if (!result.ok) {
       this.publish(generation, { status: 'error', message: result.error.message })
       return
     }
     const view = result.value
     this.publish(generation, view.routes === null
-      ? { status: 'ready-without-routes' }
-      : { status: 'ready-with-routes', presetName: view.presetName, routes: view.routes })
+      ? { status: 'ready-without-routes', recoveryRequired: view.recoveryRequired }
+      : {
+        status: 'ready-with-routes',
+        presetName: view.presetName,
+        routes: view.routes,
+        recoveryRequired: view.recoveryRequired,
+      })
   }
 
   /** Stop publishing: the owning binding or plugin is gone. */

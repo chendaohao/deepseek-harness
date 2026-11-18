@@ -219,6 +219,45 @@ describe('in-process structured output', () => {
     await run.dispose()
   })
 
+  it('reports unique tool activity in first-appearance order, including structured capture', async () => {
+    const { ctx, parent } = await setup([
+      toolCallResponse('read-1', 'read', {}),
+      toolCallResponse('read-2', 'read', {}),
+      toolCallResponse('capture', STRUCTURED_OUTPUT_TOOL, { answer: 42 }),
+    ])
+    ctx.tools.register(defineContentToolFixture({
+      name: 'read', description: 'read-only probe', parameters: {},
+      execute: () => Promise.resolve([{ type: 'text', text: 'read' }]),
+    }))
+    const run = await startTestActivation(ctx, 'spawn', structuredRequest(parent))
+
+    const result = await run.result
+    expect(result.structured).toEqual({ answer: 42 })
+    expect(result.toolNames).toEqual(['read', STRUCTURED_OUTPUT_TOOL])
+    await run.dispose()
+  })
+
+  it('excludes a denied write from successful tool activity', async () => {
+    const { ctx, parent } = await setup([
+      toolCallResponse('write-1', 'write', {}),
+      textResponse('reported denial'),
+    ])
+    ctx.tools.register(defineContentToolFixture({
+      name: 'write', description: 'denied write probe', parameters: {},
+      execute: () => { throw new Error('denied') },
+    }))
+    const run = await startTestActivation(ctx, 'spawn', {
+      parent,
+      prompt: [{ type: 'text', text: 'Try the denied write and report it' }],
+    })
+
+    const result = await run.result
+    expect(result.stopReason).toBe('completed')
+    expect(result.toolNames).toBeUndefined()
+    expect(result.attemptedToolNames).toEqual(['write'])
+    await run.dispose()
+  })
+
   it('stops the turn after a successful capture — no extra model step is spent', async () => {
     const { ctx, parent, adapter } = await setup([
       toolCallResponse('c1', STRUCTURED_OUTPUT_TOOL, { answer: 1 }),
@@ -615,6 +654,38 @@ describe('in-process structured output', () => {
     expect(system).toContain('recorded: true;')
     expect(system).toContain('Promise<ToolOutputMap[K]>')
     expect(system).toContain(STRUCTURED_OUTPUT_INSTRUCTION)
+    await run.dispose()
+  })
+
+  it('reports nested PTC work whose dispatch succeeded even when the program then failed', async () => {
+    const { ctx, parent } = await setup([
+      toolCallResponse('c1', RUN_CODE_NAME, { code: 'await tools.write({}); throw new Error("boom")', description: 'Write then fail' }),
+      textResponse('outer code failed'),
+    ], {
+      toolMode: 'ptc',
+      codeRun: async (request) => {
+        const write = request.bindings.at(0)?.functions.write
+        if (!write) throw new Error('write binding missing')
+        await write({ path: 'a.txt' })
+        return {
+          output: [],
+          error: { kind: 'runtime', message: 'boom after write' },
+        } as never
+      },
+    })
+    ctx.tools.register(defineContentToolFixture({
+      name: 'write', description: 'write probe', parameters: {},
+      execute: () => Promise.resolve([{ type: 'text', text: 'written' }]),
+    }))
+    const run = await startTestActivation(ctx, 'spawn', { parent, prompt: [{ type: 'text', text: 'Write then fail' }] })
+
+    const result = await run.result
+    // The nested write already changed the workspace; only the program wrapper
+    // failed. Reporting no tool activity would say the child changed nothing,
+    // and the failed wrapper itself is not credited.
+    expect(result.stopReason).toBe('completed')
+    expect(result.toolNames).toEqual(['write'])
+    expect(result.attemptedToolNames).toEqual(['write', RUN_CODE_NAME])
     await run.dispose()
   })
 

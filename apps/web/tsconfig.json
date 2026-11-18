@@ -143,6 +143,7 @@
     "tests/developer-tools-settings.e2e.ts",
     "tests/models-settings.e2e.ts",
     "tests/crew-routes.e2e.ts",
+    "tests/crew-route-header.e2e.ts",
     "tests/deepseek-messages-settings.e2e.ts",
     "tests/model-badge.e2e.ts",
     "tests/deepseek-messages-chat.e2e.ts",

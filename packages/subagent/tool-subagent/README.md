@@ -52,6 +52,7 @@ Load the subagent service, an in-process or remote backend, and this tool; then 
 | `modelSelectionSettings` | `false` | Sample the Host's exact-route authorization preference for each top-level Session; a standing preset observes matching Sessions, while direct Agent setup passes its Session explicitly; requires provider `agentOptions` support |
 | `routeSettingsNamespace` | — | Read the named Host route-settings namespace as this instance's baseline child route on every call; a child that namespace routed records that fact and re-resolves it at later requests while its parent Session is live, preserving its persisted route when that parent is not loaded, so a settings update needs neither a rebuild nor a restart. Writes into that namespace are refused while a child that follows it is running. Configured `agentOptions` stays as the fallback beneath it; requires a composed route-settings row whose entry id names the same namespace, and provider `agentOptions` support |
 | `agentOptions` | — | Configured child `provider`, `model`, adapter-owned `reasoningEffort`, and positive `maxTokens` defaults; requires provider `agentOptions` support and overlays any provider-owned route defaults |
+| `outputSchema` | — | Optional object-rooted JSON Schema for structured child results; both Loader and direct apply validate it with the shared object-schema rules, the delegation forwards it to `startActivation`, and providers without the `outputSchema` capability reject it |
 | `agentPreset` | — | Default independent child preset id; requires in-process spawn |
 | `allowedAgentPresets` | — | Non-empty preset-id allowlist exposed as the model's optional `agent_preset` enum; must include `agentPreset` when both are set |
 | `maxDepth` | Host setting (`1`) | Absolute delegation-depth cap (`0` forbids delegation); `'provider-managed'` sends no cap to an out-of-process provider |
@@ -108,6 +109,8 @@ One instance is one provider plus one tool name. The plugin registers its defini
 ### Activation ownership
 
 The tool calls `ctx.subagents.startActivation()` with parent delivery selected. The runtime owns startup cancellation, execution, outcome reporting, and cleanup. A startup failure is an errored tool result. Rejections before startup are coded: a missing calling Agent, `llm` service, or effective parent route throws `ToolContextUnavailableError`; an empty or unpaired route field throws `ToolArgsError`; and `SubagentError` reports a disabled selection (`MODEL_SELECTION_DISABLED`, `PRESET_SELECTION_DISABLED`), a preset outside the allowlist (`PRESET_NOT_ALLOWED`), a route the Session does not authorize (`MODEL_ROUTE_NOT_ALLOWED`), an LLM provider unknown to discovery (`LLM_PROVIDER_NOT_FOUND`), or a provider replaced during route preflight (`PROVIDER_CHANGED`). Failures after publication arrive through the completion notice, with diagnostics and partial output preserved by the runtime.
+
+Route preflight reports its exact attempted route through `subagent/route-preflighted` after the adapter accepts or rejects it, keyed by the tool execution token. A resolution failure before adapter preflight emits no such event. Once `startActivation()` returns with the catalog committed, the tool emits `subagent/materialized` with the same token and the returned child id.
 
 ### Result acknowledgement
 

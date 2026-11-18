@@ -21,6 +21,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       /** Identity the attempt wanted to record. */
       readonly attemptedPresetId: string
     }
+    /** A newer role failure arrived while a recovery route was being validated. */
+    'crew/recovery-conflict': {
+      /** Session whose recovery state changed. */
+      readonly sessionId: SessionId
+      /** Role whose latest failure changed. */
+      readonly role: CrewRole
+    }
   }
 }
 
@@ -58,6 +65,8 @@ export interface CrewSessionView {
   routes: readonly CrewRoleRouteView[] | null
   /** Roles replaced one at a time after their route failed. */
   replaced: readonly CrewRole[]
+  /** Roles whose current route still needs explicit recovery before further work. */
+  recoveryRequired: readonly CrewRole[]
 }
 
 /** A complete route set copied from one combination. */

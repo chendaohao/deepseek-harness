@@ -818,6 +818,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'a new Peer distinct from every other Peer.',
       },
       {
+        signature: 'authenticatedUrl(baseUrl: string): string | undefined',
+        description: 'Add the current process launch token to an ordinary Web application URL.',
+        parameters: [{ name: 'baseUrl', description: 'clean application URL whose authority and mount are preserved.' }],
+        returns: 'tokenized URL for initial login, or `undefined` when no registered credential provider mints browser sessions.',
+      },
+      {
         signature: 'readonly authentication: ConnectionAuthentication',
         description: 'Credential verifier sub-service; consumers inject `connection.authentication`.',
         parameters: [],
@@ -840,6 +846,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Verify credentials without applying an HTTP response or source policy.',
         parameters: [{ name: 'request', description: 'current carrier headers and cancellation facts.' }],
         returns: 'the first live Peer, 401 if no provider accepts, or 503 when verification failed without success.',
+      },
+      {
+        signature: 'authenticatedUrl(baseUrl: string): string | undefined',
+        description: 'Ask each registered provider for a browser-launch URL.',
+        parameters: [{ name: 'baseUrl', description: 'clean application URL whose authority and mount are preserved.' }],
+        returns: 'the first provider\'s tokenized URL, or undefined when none mints one.',
       },
     ],
   },
@@ -975,6 +987,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Replace one role\'s route after a failed delegation made it unusable.\n\nThe other two roles keep theirs, and the session stops matching its source combination. No delegation is retried here: the caller decides whether to resume the settled child, because an automatic retry could repeat whatever the failed request had already done.',
         parameters: [{ name: 'agent', description: 'live Agent whose role route changes.' }, { name: 'role', description: 'role being repaired.' }, { name: 'route', description: 'the route that role now uses.' }, { name: 'signal', description: 'carrier cancellation, owning the call until the route lands.' }],
         returns: 'the route the session now records for that role.',
+      },
+      {
+        signature: '@Remote(\'confirmRoleRoute\') async confirmRoleRoute( agent: Agent, role: CrewRole, signal: AbortSignal, ): Promise<CrewRoleRoute>',
+        description: 'Confirm a role\'s existing route as usable again, clearing its recovery block without naming a replacement.\n\nA session that recorded no combination has no per-role route to replace, so replaceRole cannot run for it; this is the one recovery action such a session has. It is also the way any session acknowledges that a failed route may be used again once its cause is gone — a reopened quota window, for example — which a replacement cannot express because the route stays the same one.\n\nThe confirmation carries role identity only. It writes no route, so the route cannot go stale; what a caller could get wrong is acting on a failure that has since been superseded, and the failure-sequence compare-and-set below rejects exactly that. No delegation is retried here; the caller decides whether to resume the settled child.',
+        parameters: [{ name: 'agent', description: 'live Agent whose role recovery is confirmed.' }, { name: 'role', description: 'role being confirmed.' }, { name: 'signal', description: 'carrier cancellation, owning the call until it lands.' }],
+        returns: 'the route the role now uses, so the caller can show what it confirmed.',
       },
     ],
   },
@@ -1916,9 +1934,10 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'complete\') complete(agent: Agent, ref: GoalRef): GoalView',
-        description: 'Mark a current non-complete goal complete and disarm it.',
+        description: 'Mark a current non-complete goal complete and disarm it.\n\nThe `goal/pre-complete` chain decides immediately before the durable append, so a policy refuses the same state the append would write and no event can commit between the two. A refusal throws GoalCompletionRejected carrying the policy\'s own error identity.',
         parameters: [{ name: 'agent', description: 'owning live agent.' }, { name: 'ref', description: 'expected current revision.' }],
         returns: 'the completed view.',
+        throws: ['{@link GoalError} when no goal matches, the ref is stale, or the phase is not stoppable.', '{@link GoalCompletionRejected} when a `goal/pre-complete` listener refuses.'],
       },
       {
         signature: 'block(agent: Agent, ref: GoalRef, reason: GoalBlockReason): GoalView',
@@ -5592,6 +5611,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'payload', description: '.change - fresh current projection or clear tombstone.' }],
   },
   {
+    name: 'goal/pre-complete',
+    mode: 'waterfall',
+    signature: '\'goal/pre-complete\'( this: import(\'@deepseek-ai/dsh-scope\').Scoped<Agent>, payload: GoalCompleteRequest, next: () => GoalCompleteDecision, ): GoalCompleteDecision',
+    summary: 'Completion policy for one live goal, dispatched inside GoalService.complete after the compare-and-set check and immediately before the durable `goal/change` append.',
+    description: 'Completion policy for one live goal, dispatched inside GoalService.complete after the compare-and-set check and immediately before the durable `goal/change` append. The chain is synchronous, so no event can commit between a listener\'s read and the append it guards: a listener judges exactly the state the append acts on. `next()` delegates to the append and returns `allow`; a listener that refuses returns `deny` without calling `next()`, which vetoes the append and every listener beneath it. Both the `update_goal` tool and a Remote client reach this point, because it lives in the service operation rather than in a tool gate. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.',
+    parameters: [{ name: 'payload', description: '.goal - exact pre-completion snapshot under the compare-and-set ref.' }],
+  },
+  {
     name: 'hmr/change',
     mode: 'emit',
     signature: '\'hmr/change\'(url: string): void',
@@ -5808,6 +5835,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'info', description: 'run identity, durable direct creator `parentSessionId`, and terminal outcome.' }],
   },
   {
+    name: 'subagent/materialized',
+    mode: 'emit',
+    signature: '\'subagent/materialized\'(token: ToolExecutionToken, childId: SessionId): void',
+    summary: 'One delegation returned from activation after the manager committed the child\'s catalog entry.',
+    description: 'One delegation returned from activation after the manager committed the child\'s catalog entry. This process-local edge correlates the exact tool execution with the published child; `subagent/start` also covers cold resumes and cannot provide that correlation.',
+    parameters: [{ name: 'token', description: 'token of the executing delegation call.' }, { name: 'childId', description: 'published child Session identity.' }],
+  },
+  {
     name: 'subagent/provider-added',
     mode: 'emit',
     signature: '\'subagent/provider-added\'(provider: SubagentProvider): void',
@@ -5822,6 +5857,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'A provider left the registry.',
     description: 'A provider left the registry. Accepted runs remain holder-owned.',
     parameters: [{ name: 'name', description: 'the provider name that no longer resolves.' }],
+  },
+  {
+    name: 'subagent/route-preflighted',
+    mode: 'emit',
+    signature: '\'subagent/route-preflighted\'(token: ToolExecutionToken, route: PreflightedChildRoute): void',
+    summary: 'One delegation resolved its exact child route and the adapter\'s preflight then accepted or rejected it, before any child exists.',
+    description: 'One delegation resolved its exact child route and the adapter\'s preflight then accepted or rejected it, before any child exists. A policy plugin correlating a later failure with the route that produced it reads this instead of re-deriving the route from settings, which a concurrent edit can already have moved. Keyed by the execution\'s own token, never by the model-supplied call id: two callers may reuse an id within one step. No event is emitted when resolution fails before adapter preflight runs.',
+    parameters: [{ name: 'token', description: 'token of the executing delegation call.' }, { name: 'route', description: 'exact provider, model, and effort the preflight attempted.' }],
   },
   {
     name: 'subagent/start',
@@ -6361,7 +6404,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'AuthenticationProvider',
-    declaration: 'export interface AuthenticationProvider {\n    authenticate(request: ConnectionTrustRequest): PeerScope | undefined;\n}',
+    declaration: 'export interface AuthenticationProvider {\n    authenticate(request: ConnectionTrustRequest): PeerScope | undefined;\n    authenticatedUrl?(baseUrl: string): string | undefined;\n}',
   },
   {
     name: 'AuthorizationEntry',
@@ -6629,7 +6672,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ConnectionAuthentication',
-    declaration: 'export class ConnectionAuthentication extends Service {\n    constructor(ctx: Context);\n    register(provider: AuthenticationProvider): () => Promise<void>;\n    authenticate(request: ConnectionTrustRequest): PeerAdmission;\n}',
+    declaration: 'export class ConnectionAuthentication extends Service {\n    constructor(ctx: Context);\n    register(provider: AuthenticationProvider): () => Promise<void>;\n    authenticate(request: ConnectionTrustRequest): PeerAdmission;\n    authenticatedUrl(baseUrl: string): string | undefined;\n}',
   },
   {
     name: 'ConnectionFetchHandler',
@@ -6853,7 +6896,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CrewSessionView',
-    declaration: 'export interface CrewSessionView {\n    sessionId: string;\n    presetId: string | null;\n    presetName: string | null;\n    routes: readonly CrewRoleRouteView[] | null;\n    replaced: readonly CrewRole[];\n}',
+    declaration: 'export interface CrewSessionView {\n    sessionId: string;\n    presetId: string | null;\n    presetName: string | null;\n    routes: readonly CrewRoleRouteView[] | null;\n    replaced: readonly CrewRole[];\n    recoveryRequired: readonly CrewRole[];\n}',
   },
   {
     name: 'CronInput',
@@ -7482,6 +7525,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'GoalChanged',
     declaration: 'export interface GoalChanged {\n    readonly operation: GoalOperation;\n    readonly ref: GoalRef;\n    readonly goal?: GoalView;\n}',
+  },
+  {
+    name: 'GoalCompleteDecision',
+    declaration: 'export type GoalCompleteDecision = {\n    readonly kind: \'allow\';\n} | {\n    readonly kind: \'deny\';\n    readonly reason: string;\n    readonly error: GoalCompletionErrorInfo;\n};',
+  },
+  {
+    name: 'GoalCompleteRequest',
+    declaration: 'export interface GoalCompleteRequest {\n    readonly agent: Agent;\n    readonly goal: GoalSnapshot;\n}',
+  },
+  {
+    name: 'GoalCompletionErrorInfo',
+    declaration: 'export interface GoalCompletionErrorInfo {\n    readonly name: string;\n    readonly code: string;\n}',
   },
   {
     name: 'GoalId',
@@ -8530,6 +8585,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'PostToolDecision',
     declaration: 'export type PostToolDecision = {\n    kind: \'accept\';\n    content?: ContentBlock[];\n    value?: never;\n    additionalContexts?: UserMessage[];\n} | {\n    kind: \'accept\';\n    value: JsonValue;\n    content?: never;\n    additionalContexts?: UserMessage[];\n} | {\n    kind: \'block\';\n    feedback: ContentBlock[];\n    info?: ToolErrorInfo;\n    additionalContexts?: UserMessage[];\n};',
+  },
+  {
+    name: 'PreflightedChildRoute',
+    declaration: 'export interface PreflightedChildRoute {\n    readonly provider: string;\n    readonly model: string;\n    readonly reasoningEffort?: ReasoningEffortId | undefined;\n}',
   },
   {
     name: 'PreparedAdapterCall',
@@ -10245,7 +10304,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SubagentResult',
-    declaration: 'export interface SubagentResult {\n    readonly output: readonly ContentBlock[];\n    readonly budget?: TurnBudgetReport;\n    readonly structured?: unknown;\n    readonly diagnostic?: string;\n    readonly abortCause?: TurnEndCancelCause;\n    readonly stopReason: SubagentStopReason;\n}',
+    declaration: 'export interface SubagentResult {\n    readonly output: readonly ContentBlock[];\n    readonly budget?: TurnBudgetReport;\n    readonly structured?: unknown;\n    readonly toolNames?: string[] | undefined;\n    readonly attemptedToolNames?: string[] | undefined;\n    readonly diagnostic?: string;\n    readonly failure?: LlmFailure;\n    readonly abortCause?: TurnEndCancelCause;\n    readonly stopReason: SubagentStopReason;\n}',
   },
   {
     name: 'SubagentRouteResolution',

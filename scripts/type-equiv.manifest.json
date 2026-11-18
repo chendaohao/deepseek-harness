@@ -1534,6 +1534,16 @@
     },
     {
       "doc": "docs/subsystems/subagent.md",
+      "symbol": "SubagentSettlementModelRoute",
+      "source": "packages/subagent/subagent/src/continuation-messages.ts"
+    },
+    {
+      "doc": "docs/subsystems/subagent.md",
+      "symbol": "SubagentSettlementAttribution",
+      "source": "packages/subagent/subagent/src/continuation-messages.ts"
+    },
+    {
+      "doc": "docs/subsystems/subagent.md",
       "symbol": "SubagentSettledMessageSource",
       "source": "packages/subagent/subagent/src/continuation-messages.ts"
     },

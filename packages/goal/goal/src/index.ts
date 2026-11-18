@@ -25,6 +25,7 @@ import {
 import type { GoalFoldState } from './fold.ts'
 import {
   GOAL_CHANGE_VERSION,
+  GoalCompletionRejected,
   GoalError,
 } from './runtime.ts'
 import type {
@@ -50,7 +51,7 @@ import type {
 
 export type * from './types.ts'
 export type * from './domain.ts'
-export { GOAL_CHANGE_VERSION, GoalError, GoalId } from './runtime.ts'
+export { GOAL_CHANGE_VERSION, GoalCompletionRejected, GoalError, GoalId } from './runtime.ts'
 export { decodeGoalChange, foldGoal, goalChangeRef } from './fold.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -386,9 +387,16 @@ export class GoalService extends TypertRemoteService {
 
   /**
    * Mark a current non-complete goal complete and disarm it.
+   *
+   * The `goal/pre-complete` chain decides immediately before the durable
+   * append, so a policy refuses the same state the append would write and no
+   * event can commit between the two. A refusal throws
+   * {@link GoalCompletionRejected} carrying the policy's own error identity.
    * @param agent - owning live agent.
    * @param ref - expected current revision.
    * @returns the completed view.
+   * @throws {@link GoalError} when no goal matches, the ref is stale, or the phase is not stoppable.
+   * @throws {@link GoalCompletionRejected} when a `goal/pre-complete` listener refuses.
    */
   @Remote('complete')
   complete(agent: Agent, ref: GoalRef): GoalView {
@@ -399,6 +407,14 @@ export class GoalService extends TypertRemoteService {
       ['active', 'paused', 'blocked'],
       'complete',
       'disarmed',
+      (current) => {
+        const decision = agentEvents(this.ctx, agent).waterfall(
+          'goal/pre-complete',
+          { goal: current },
+          () => ({ kind: 'allow' }) as const,
+        )
+        if (decision.kind === 'deny') throw new GoalCompletionRejected(decision.reason, decision.error)
+      },
     )
   }
 
@@ -525,7 +541,16 @@ export class GoalService extends TypertRemoteService {
     }
   }
 
-  /** Shared validated phase transition. */
+  /**
+   * Shared validated phase transition.
+   * @param agent - owning live agent.
+   * @param ref - expected current revision.
+   * @param operation - phase change being requested.
+   * @param allowed - phases this operation accepts.
+   * @param phase - phase the goal moves to.
+   * @param activation - activation the goal ends with.
+   * @param decide - policy consulted after validation and before the append.
+   */
   private transition(
     agent: Agent,
     ref: GoalRef,
@@ -533,11 +558,13 @@ export class GoalService extends TypertRemoteService {
     allowed: readonly GoalPhase[],
     phase: GoalPhase,
     activation: GoalActivation,
+    decide?: (current: GoalSnapshot) => void,
   ): GoalView {
     const [state, runtime] = this.prepareMutation(agent)
     const currentState = this.expectCurrent(state, ref)
     const current = currentState.goal
     if (!allowed.includes(current.phase)) throw this.transitionError(current, operation, allowed)
+    decide?.(current)
     return this.commitCurrent(agent, currentState, runtime, operation, this.withPhase(current, phase), activation)
   }
 

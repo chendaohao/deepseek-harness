@@ -428,8 +428,10 @@ describe('dsh-tool-subagent model selection', () => {
 
   it('rejects preflight without an effective provider and model', async () => {
     const ctx = await setup({ provider: 'mock' })
-    await expect(preflightChildLlmRoute(ctx.llm, {}, undefined, AbortSignal.abort()))
+    const settled = vi.fn()
+    await expect(preflightChildLlmRoute(ctx.llm, {}, undefined, AbortSignal.abort(), true, settled))
       .rejects.toThrow('without an effective provider and model')
+    expect(settled).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -486,7 +488,9 @@ describe('dsh-tool-subagent model selection', () => {
 
   it('rejects adapter-owned authentication failures before child creation', async () => {
     let starts = 0
+    const preflighted = vi.fn()
     const ctx = await setup({ provider: 'mock', withModelSelection: true }, { onStart: () => { starts += 1 } })
+    ctx.on('subagent/route-preflighted', preflighted)
     ctx.llm.registerAdapter(['alpha'], new class extends MockAdapter {
       override preflight(): Promise<void> {
         return Promise.reject(new Error('missing credential'))
@@ -499,6 +503,10 @@ describe('dsh-tool-subagent model selection', () => {
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('missing credential')
     expect(starts).toBe(0)
+    expect(preflighted).toHaveBeenCalledOnce()
+    // Explicit route selection inherits no effort; the adapter default is not
+    // misreported as an effort the failed request supplied.
+    expect(preflighted.mock.calls[0]?.[1]).toEqual({ provider: 'alpha', model: 'fast-model' })
   })
 
   it('normalizes a configured effort the exact model cannot take before child creation', async () => {
@@ -595,7 +603,9 @@ describe('dsh-tool-subagent model selection', () => {
 
   it('keeps pure inherited routing usable without resolving an LLM route', async () => {
     const started = vi.fn()
+    const preflighted = vi.fn()
     const ctx = await setup({ provider: 'mock' }, { onStart: started })
+    ctx.on('subagent/route-preflighted', preflighted)
     const adapter = new MockAdapter([])
     const resolve = vi.spyOn(adapter, 'resolveModel')
     ctx.llm.registerAdapter(['alpha'], adapter)
@@ -604,6 +614,7 @@ describe('dsh-tool-subagent model selection', () => {
     expect(result.isError).toBe(false)
     expect(started).toHaveBeenCalledOnce()
     expect(resolve).not.toHaveBeenCalled()
+    expect(preflighted).not.toHaveBeenCalled()
   })
 
   it('enforces Session authorization when a fork tool explicitly enables model selection', async () => {

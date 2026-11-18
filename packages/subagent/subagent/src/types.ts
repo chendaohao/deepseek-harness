@@ -9,7 +9,7 @@
 
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import type { Branded } from '@deepseek-ai/dsh-brand'
-import type { ContentBlock, MessageId } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, LlmFailure, MessageId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { TurnEndCancelCause } from '@deepseek-ai/dsh-session'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
@@ -299,6 +299,13 @@ export interface SubagentResult {
    * schema-agnostic.
    */
   readonly structured?: unknown
+  /** Tool names with a non-error result in the epoch, unique in first-result order. */
+  readonly toolNames?: string[] | undefined
+  /**
+   * Tool names whose bodies may have run, including failed and unresolved calls,
+   * unique in first-recorded order. Explicit pre-dispatch failures are omitted.
+   */
+  readonly attemptedToolNames?: string[] | undefined
   /**
    * Provider-authored, non-assistant failure detail for a non-`completed`
    * result. Providers keep this text free of tool inputs, file contents,
@@ -306,6 +313,11 @@ export interface SubagentResult {
    * to 4096 UTF-8 bytes. Consumers present it separately from {@link output}.
    */
   readonly diagnostic?: string
+  /**
+   * Structured model-request failure behind {@link diagnostic}, when the child
+   * recorded one. Recovery policies read this field instead of parsing display text.
+   */
+  readonly failure?: LlmFailure
   /**
    * Who cancelled the last consumed turn, when {@link stopReason} is
    * `aborted`. A person typing into the child's own session and a delegating

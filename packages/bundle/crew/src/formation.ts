@@ -34,11 +34,17 @@ import {
   CREW_ROLES,
   crewRoutesOf,
   crewRoutesProjectionDefinition,
+  confirmCrewRoleRoute,
   recordCrewRoutes,
   replaceCrewRoleRoute,
   type CrewRoutesState,
 } from './routes.ts'
 import { CrewRunBudget, CrewRunBudgetConfigSchema, type CrewRunBudgetConfig } from './run-budget.ts'
+import { startCrewRecovery } from './recovery.ts'
+import type { CrewRecoveryReader } from './recovery.ts'
+import { startCrewDelivery } from './delivery.ts'
+import { CrewConcurrencyConfigSchema, startCrewConcurrency } from './concurrency.ts'
+import type { CrewConcurrencyConfig } from './concurrency.ts'
 // Client-safe vocabulary: these names cross the Remote boundary, so they live
 // on the package's `./types` subpath and this module only re-states their use.
 import type {
@@ -53,7 +59,7 @@ import type {
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'crew-formation'
 /** Services required to own a session's formation. */
-export const inject = ['sessionProjections', 'subagentRouteSettings', 'agents', 'tokenMeter']
+export const inject = ['sessionProjections', 'subagentRouteSettings', 'agents', 'tokenMeter', 'subagents', 'sessions']
 
 /** Deployment namespaces, in the order the Models page renders them. */
 export interface Config {
@@ -65,6 +71,8 @@ export interface Config {
   reviewer: string
   /** Per-turn limits applied to every Crew role child; read again for each new turn. */
   readonly budget?: Volatile<CrewRunBudgetConfig>
+  /** Active role children plus admitted materializations per Crew Session. */
+  readonly concurrency?: Volatile<CrewConcurrencyConfig>
 }
 
 /**
@@ -76,7 +84,7 @@ export interface Config {
  * question "did THIS session pin a route for that role".
  */
 export class CrewFormation extends TypertRemoteService {
-  static inject = ['sessionProjections', 'subagentRouteSettings', 'llm', 'agents', 'tokenMeter']
+  static inject = ['sessionProjections', 'subagentRouteSettings', 'llm', 'agents', 'tokenMeter', 'subagents', 'sessions']
 
   /** Live role namespaces and per-turn budgets exposed to the settings editor. */
   static Config = z.object({
@@ -84,9 +92,11 @@ export class CrewFormation extends TypertRemoteService {
     planner: z.string().min(1).required(),
     reviewer: z.string().min(1).required(),
     budget: CrewRunBudgetConfigSchema.default({}).volatile(),
+    concurrency: CrewConcurrencyConfigSchema.default({}).volatile(),
   })
 
   private handle!: ProjectionHandle<CrewRoutesState>
+  private recovery: CrewRecoveryReader = { required: () => [], failureSeq: () => undefined }
 
   constructor(ctx: Context, private config: Config) {
     super(ctx, 'crewFormation')
@@ -101,6 +111,13 @@ export class CrewFormation extends TypertRemoteService {
       const dispose = this.ctx.subagentRouteSettings.registerResolver(namespace, this.resolverFor(role))
       this.ctx.effect(() => dispose, `crew-formation: ${namespace} session resolver`)
     }
+    this.recovery = await startCrewRecovery(this.ctx, {
+      worker: this.config.worker,
+      planner: this.config.planner,
+      reviewer: this.config.reviewer,
+    })
+    await startCrewDelivery(this.ctx)
+    startCrewConcurrency(this.ctx, () => this.config.concurrency)
   }
 
   /**
@@ -147,6 +164,7 @@ export class CrewFormation extends TypertRemoteService {
         ? null
         : CREW_ROLES.map(role => ({ role, ...state.routes?.[role] } as CrewRoleRouteView)),
       replaced: state?.replaced ?? [],
+      recoveryRequired: [...this.recovery.required(session)],
     }
   }
 
@@ -230,9 +248,81 @@ export class CrewFormation extends TypertRemoteService {
     if (crewRoutesOf(this.handle, session).routes === null) {
       throw new Error(`crew session "${session.id}" has no recorded routes; select a combination first`)
     }
+    const failureSeq = this.recovery.failureSeq(session, role)
     await this.assertRoute(route, signal)
+    if (this.recovery.failureSeq(session, role) !== failureSeq) {
+      throw new RemoteError(
+        'crew/recovery-conflict',
+        'A newer role failure arrived during route validation; review it and retry the recovery action',
+        { sessionId: session.id, role },
+      )
+    }
     replaceCrewRoleRoute(session, role, route)
     return { ...route }
+  }
+
+  /**
+   * Confirm a role's existing route as usable again, clearing its recovery block
+   * without naming a replacement.
+   *
+   * A session that recorded no combination has no per-role route to replace, so
+   * {@link replaceRole} cannot run for it; this is the one recovery action such
+   * a session has. It is also the way any session acknowledges that a failed
+   * route may be used again once its cause is gone — a reopened quota window,
+   * for example — which a replacement cannot express because the route stays the
+   * same one.
+   *
+   * The confirmation carries role identity only. It writes no route, so the
+   * route cannot go stale; what a caller could get wrong is acting on a failure
+   * that has since been superseded, and the failure-sequence compare-and-set
+   * below rejects exactly that. No delegation is retried here; the caller
+   * decides whether to resume the settled child.
+   * @param agent - live Agent whose role recovery is confirmed.
+   * @param role - role being confirmed.
+   * @param signal - carrier cancellation, owning the call until it lands.
+   * @returns the route the role now uses, so the caller can show what it confirmed.
+   */
+  @Remote('confirmRoleRoute')
+  async confirmRoleRoute(
+    agent: Agent,
+    role: CrewRole,
+    signal: AbortSignal,
+  ): Promise<CrewRoleRoute> {
+    const session = agent.session
+    const current = this.currentRouteOf(role, session)
+    const failureSeq = this.recovery.failureSeq(session, role)
+    await this.assertRoute(current, signal)
+    if (this.recovery.failureSeq(session, role) !== failureSeq) {
+      throw new RemoteError(
+        'crew/recovery-conflict',
+        'A newer role failure arrived during route validation; review it and retry the recovery action',
+        { sessionId: session.id, role },
+      )
+    }
+    confirmCrewRoleRoute(session, role)
+    return { ...current }
+  }
+
+  /**
+   * The route one role currently runs, whether the session recorded it or the
+   * role's namespace supplies it.
+   * @param role - role whose effective route is read.
+   * @param session - session the delegation would use.
+   * @returns the exact provider, model, and effort that role would run.
+   */
+  private currentRouteOf(role: CrewRole, session: Session): CrewRoleRoute {
+    const recorded = this.recorded(session)?.routes?.[role]
+    if (recorded !== undefined) return { ...recorded }
+    const resolution = this.ctx.subagentRouteSettings.resolutionOf(this.config[role])
+    if (resolution === undefined) {
+      throw new Error(`crew formation: route-settings namespace "${this.config[role]}" has no serving row`)
+    }
+    const fallback = resolution.forSession(session) ?? resolution.current()
+    return {
+      provider: fallback.provider,
+      model: fallback.model,
+      reasoningEffort: fallback.reasoningEffort,
+    }
   }
 
   /** The route set one session records, or undefined when it recorded none. */

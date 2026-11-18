@@ -182,6 +182,14 @@ admit( request: ConnectionTrustRequest, appendHeader?: (name: 'set-cookie', valu
  * @returns a new Peer distinct from every other Peer.
  */
 createPeer(options: { readonly principal: Principal; readonly interactions?: 'answer' | 'none' }): PeerScope
+
+/**
+ * Add the current process launch token to an ordinary Web application URL.
+ * @param baseUrl - clean application URL whose authority and mount are preserved.
+ * @returns tokenized URL for initial login, or `undefined` when no registered
+ *   credential provider mints browser sessions.
+ */
+authenticatedUrl(baseUrl: string): string | undefined
 ```
 
 Types: [Principal](typert.md)
@@ -208,6 +216,13 @@ register(provider: AuthenticationProvider): () => Promise<void>
  * @returns the first live Peer, 401 if no provider accepts, or 503 when verification failed without success.
  */
 authenticate(request: ConnectionTrustRequest): PeerAdmission
+
+/**
+ * Ask each registered provider for a browser-launch URL.
+ * @param baseUrl - clean application URL whose authority and mount are preserved.
+ * @returns the first provider's tokenized URL, or undefined when none mints one.
+ */
+authenticatedUrl(baseUrl: string): string | undefined
 ```
 
 Types: [AuthenticationProvider](../../packages/client/connection/README.md#browser-authentication-and-request-trust)

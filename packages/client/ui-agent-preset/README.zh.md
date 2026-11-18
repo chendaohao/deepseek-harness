@@ -51,7 +51,7 @@ Crew 会话头部显示该会话实际记录的模型组合，而不是模型设
 
 `CreatePluginMenuItem` 使用共享的预设列表 store，向 `plugins.add.actions` 贡献菜单项。选择时先调用页面传入的 `onDismiss()`，再调用与设置页 `creatorDraft` 相同的 `startCreatorDraft` 回调。该回调通过 `AgentPresetSeatController` 暂存 `cordis`（主区空白 Session 列出其他 preset 时不暂存，因为导航会打开另一个空白 Session，原空白 Session 保持不变），再通过显式保留草稿并传入 `agentPreset: 'cordis'` 的 `uiWorkspace.startSession` 调用打开任务，由 Host 以创造模式组合被复用的空白 Session 或新 Session；没有目标工作区时，暂存选择在 Session 绑定可用时应用。暂存选择应用后即清除。代码工作工具开启或关闭时均使用同一个选择器和选择 store，`AgentPresetSeat` 通过共享的 `Toast` 组件显示拒绝原因。
 
-`CrewRoutesViewController` 按 Provider 绑定读取 `crewFormation/view`，插件或绑定释放后停止读取。换路弹窗读取 `session/modelCatalog`，并调用同一绑定的 `crewFormation/replaceRole`；成功后重新读取 `view`，不发送续作或重试。
+`CrewRoutesViewController` 按 Provider 绑定读取 `crewFormation/view`，插件或绑定释放后停止读取。换路弹窗读取 `session/modelCatalog`，并调用同一绑定的 `crewFormation/replaceRole`；成功后重新读取 `view`，不发送续作或重试。等待恢复的角色可以保存未改变的路由，作为显式恢复确认；其他角色的未变化路由仍不执行写入。
 
 `AgentPresetSeatController.select()` 与 `apply()` 返回本次尝试的结果：Host 提交暂存 preset 时为 `applied`；没有当前 Session 时为 `staged`；忙碌、没有暂存选择、Session 已开始或已使用该 preset，或 Host 最终落在其他 preset 时为 `unchanged`；Host 拒绝时为携带原始原因的 `refused`。选择器注入的 `select` 根据该结果报告 `agent_preset_switch`，并且只返回拒绝原因。
 

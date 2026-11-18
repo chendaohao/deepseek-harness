@@ -21,10 +21,22 @@ export interface CrewRouteRepairActions {
   readonly loadCrewRouteCatalog: () => Promise<CrewRouteCatalogOutcome>
   /** Replace exactly one role, without retrying its failed work. */
   readonly replaceCrewRole: (role: CrewRole, route: CrewRoleRoute) => Promise<CrewRouteRepairOutcome>
+  /**
+   * Confirm one role's current route as usable again, for a session that
+   * recorded no combination and therefore has no route to replace.
+   */
+  readonly confirmCrewRoleRoute: (role: CrewRole) => Promise<CrewRouteRepairOutcome>
 }
 
 interface Props extends CrewRouteRepairActions {
-  readonly routes: readonly CrewRoleRouteView[]
+  /**
+   * Every role's recorded route, or null when the session recorded no
+   * combination. A session without recorded routes has no per-role route to
+   * replace, so this dialog offers the confirmation action instead.
+   */
+  readonly routes: readonly CrewRoleRouteView[] | null
+  /** Roles for which saving the same route is an explicit recovery confirmation. */
+  readonly recoveryRequired: readonly CrewRole[]
   readonly onClose: () => void
   readonly t: TranslateNS<'settings.agentPreset'>
 }
@@ -34,7 +46,8 @@ type CatalogState =
   | { readonly status: 'ready'; readonly catalog: ModelCatalog }
   | { readonly status: 'error'; readonly message: string }
 
-function routeFor(routes: readonly CrewRoleRouteView[], role: CrewRole): CrewRoleRoute | undefined {
+function routeFor(routes: readonly CrewRoleRouteView[] | null, role: CrewRole): CrewRoleRoute | undefined {
+  if (routes === null) return undefined
   const route = routes.find(candidate => candidate.role === role)
   return route === undefined ? undefined : { provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort }
 }
@@ -82,6 +95,9 @@ function sameRoute(left: CrewRoleRoute | undefined, right: CrewRoleRoute | undef
 /** Let the user select a replacement while keeping a failed write's draft intact. */
 export function CrewRouteRepairDialog(props: Props) {
   const { t } = props
+  // A session that recorded no combination has no route to replace, so the only
+  // action here is confirming that the role's own default route may run again.
+  const confirming = props.routes === null
   const [role, setRole] = useState<CrewRole>('worker')
   const [draft, setDraft] = useState<CrewRoleRoute | undefined>(() => routeFor(props.routes, 'worker'))
   const [catalog, setCatalog] = useState<CatalogState>({ status: 'loading' })
@@ -99,14 +115,18 @@ export function CrewRouteRepairDialog(props: Props) {
     if (!mounted.current) return
     setCatalog(result.ok ? { status: 'ready', catalog: result.value } : { status: 'error', message: result.message })
   }
-  useEffect(() => { void load() }, [props.loadCrewRouteCatalog])
+  // Confirming reads no catalog: it picks no replacement route.
+  useEffect(() => {
+    if (confirming) return
+    void load()
+  }, [props.loadCrewRouteCatalog, confirming])
 
   const current = routeFor(props.routes, role)
   const groups = catalog.status === 'ready' ? catalog.catalog.groups : []
   const group = draft === undefined ? undefined : groups.find(candidate => candidate.id === draft.provider)
   const model = group?.models.find(candidate => candidate.id === draft?.model)
   const efforts = model?.reasoning?.efforts ?? []
-  const unchanged = sameRoute(current, draft)
+  const unchanged = sameRoute(current, draft) && !props.recoveryRequired.includes(role)
   const incomplete = draft === undefined || !draft.provider || !draft.model || !draft.reasoningEffort
 
   const selectRole = (next: CrewRole): void => {
@@ -143,21 +163,42 @@ export function CrewRouteRepairDialog(props: Props) {
     setBusy(false)
     setFailure(result.message)
   }
+  const confirm = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setFailure(undefined)
+    const result = await props.confirmCrewRoleRoute(role)
+    if (!mounted.current) return
+    if (result.ok) {
+      props.onClose()
+      return
+    }
+    setBusy(false)
+    setFailure(result.message)
+  }
 
   return (
     <Modal
       open
       onClose={props.onClose}
-      title={t('crewRouteRepairTitle')}
+      title={t(confirming ? 'crewRouteConfirmTitle' : 'crewRouteRepairTitle')}
       closeLabel={t('crewRouteRepairCancel')}
-      description={t('crewRouteRepairDescription')}
+      description={t(confirming ? 'crewRouteConfirmDescription' : 'crewRouteRepairDescription')}
       className={css.dialog ?? ''}
       footer={(
         <div className={css.actions}>
           <Button variant="outline" disabled={busy} onClick={props.onClose}>{t('crewRouteRepairCancel')}</Button>
-          <Button variant="primary" disabled={busy || unchanged || incomplete || catalog.status !== 'ready'} onClick={() => { void save() }}>
-            {t('crewRouteRepairConfirm')}
-          </Button>
+          {confirming
+            ? (
+              <Button variant="primary" disabled={busy} onClick={() => { void confirm() }}>
+                {busy ? t('crewRouteConfirmRunning') : t('crewRouteConfirmAction')}
+              </Button>
+            )
+            : (
+              <Button variant="primary" disabled={busy || unchanged || incomplete || catalog.status !== 'ready'} onClick={() => { void save() }}>
+                {t('crewRouteRepairConfirm')}
+              </Button>
+            )}
         </div>
       )}
     >
@@ -168,8 +209,8 @@ export function CrewRouteRepairDialog(props: Props) {
             {CREW_ROLES.map(value => <option key={value} value={value}>{t(ROLE_KEYS[value])}</option>)}
           </select>
         </label>
-        {catalog.status === 'loading' ? <p className={css.notice} role="status">{t('crewRouteRepairLoading')}</p> : null}
-        {catalog.status === 'error'
+        {!confirming && catalog.status === 'loading' ? <p className={css.notice} role="status">{t('crewRouteRepairLoading')}</p> : null}
+        {!confirming && catalog.status === 'error'
           ? (
             <div className={css.error} role="alert">
               <span>{t('crewRouteRepairCatalogFailed', { message: catalog.message })}</span>
@@ -177,10 +218,10 @@ export function CrewRouteRepairDialog(props: Props) {
             </div>
           )
           : null}
-        {catalog.status === 'ready' && catalog.catalog.failures.length > 0
+        {!confirming && catalog.status === 'ready' && catalog.catalog.failures.length > 0
           ? <p className={css.notice}>{t('crewRouteRepairPartial')}</p>
           : null}
-        {draft !== undefined && catalog.status === 'ready'
+        {!confirming && draft !== undefined && catalog.status === 'ready'
           ? (
             <>
               <label className={css.field}>

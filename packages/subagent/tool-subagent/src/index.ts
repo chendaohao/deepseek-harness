@@ -9,13 +9,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-import { defineTool, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { assertObjectJsonSchema, defineTool, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
+import type { ObjectJsonSchema, ToolDefinition, ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import {
   assertSubagentMaxDepth,
   delegationDepthOf,
@@ -32,7 +32,7 @@ import {
   preflightChildLlmRoute,
   requestedAgentOptions,
 } from './model-selection.ts'
-import type { DelegationModelRequest } from './model-selection.ts'
+import type { DelegationModelRequest, PreflightedChildRoute } from './model-selection.ts'
 import { registerListSubagentModels } from './list-models.ts'
 import { SubagentPresetSelection, type PresetSelectionConfig, type PresetSelectionRequest } from './preset-selection.ts'
 import type {} from './model-selection-settings.ts'
@@ -49,6 +49,34 @@ import {
 
 export const name = 'tool-subagent'
 export const inject = ['tools', 'subagents', 'systemPrompt', 'sessionProjections', 'sessions']
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * One delegation resolved its exact child route and the adapter's preflight
+     * then accepted or rejected it, before any child exists. A policy plugin
+     * correlating a later failure with the route that produced it reads this
+     * instead of re-deriving the route from settings, which a concurrent edit
+     * can already have moved. Keyed by the execution's own token, never by the
+     * model-supplied call id: two callers may reuse an id within one step.
+     * No event is emitted when resolution fails before adapter preflight runs.
+     * @param token - token of the executing delegation call.
+     * @param route - exact provider, model, and effort the preflight attempted.
+     * @mode emit
+     */
+    'subagent/route-preflighted'(token: ToolExecutionToken, route: PreflightedChildRoute): void
+    /**
+     * One delegation returned from activation after the manager committed the
+     * child's catalog entry. This process-local edge correlates the exact tool
+     * execution with the published child; `subagent/start` also covers cold
+     * resumes and cannot provide that correlation.
+     * @param token - token of the executing delegation call.
+     * @param childId - published child Session identity.
+     * @mode emit
+     */
+    'subagent/materialized'(token: ToolExecutionToken, childId: SessionId): void
+  }
+}
 
 // Definition identity keeps shared guidance scoped to the actual visible tools,
 // including scoped overrides and independently loaded tool registries.
@@ -88,6 +116,8 @@ export interface Config extends PresetSelectionConfig {
    * Agent options applied to every child; omitted fields use child-loop defaults.
    */
   agentOptions?: AgentOptions
+  /** Object-rooted result schema requested from a backend that supports structured output. */
+  outputSchema?: ObjectJsonSchema | undefined
   /**
    * Model-facing role-specific guidance appended to the provider's delegation
    * description. Keep the provider-owned context and lifecycle facts intact.
@@ -125,6 +155,7 @@ export const Config: z<Config> = z.object({
     reasoningEffort: ReasoningEffortId
     maxTokens: number
   }),
+  outputSchema: (z.any() as z<ObjectJsonSchema | undefined>).default(undefined),
   agentPreset: z.string().min(1),
   allowedAgentPresets: (z.array(z.string().min(1)).min(1) as z<string[] | undefined>).default(undefined),
   maxDepth: z.union([z.natural().max(Number.MAX_SAFE_INTEGER), z.const('provider-managed' as const)]),
@@ -191,6 +222,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       throw new Error(`tool-subagent: ${field} is no longer supported; configure persona and tool plugins in an Agent Preset and select it with agentPreset (spawn only)`)
     }
   }
+  if (config.outputSchema !== undefined) assertObjectJsonSchema(config.outputSchema)
   const presets = new SubagentPresetSelection(config)
   if (presets.configured && ctx.get('agentPresets') === undefined) {
     throw new Error('tool-subagent: agent preset selection requires the agent-presets service')
@@ -470,6 +502,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             requestedChildAgentOptions,
             exec.signal,
             inheritParentReasoningEffort,
+            (route) => { ctx.emit('subagent/route-preflighted', exec.token, route) },
           )
           if (ctx.subagents.getProvider(config.provider) !== subagentProvider) {
             throw new SubagentError(
@@ -494,9 +527,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           label: args.description,
           ...args.name === undefined ? {} : { name: args.name },
           ...request,
+          ...config.outputSchema === undefined ? {} : { outputSchema: config.outputSchema },
           signal: exec.signal,
           delivery: 'parent',
         })
+        ctx.emit('subagent/materialized', exec.token, started.childId)
         if (followsWorkerRoute && workerRouteConfig !== undefined && config.routeSettingsNamespace !== undefined) {
           // The marker is durable so a cold resume reinstalls from it; this
           // live install is what makes the child's NEXT request observe the

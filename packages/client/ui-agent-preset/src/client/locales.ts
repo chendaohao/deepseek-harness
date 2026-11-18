@@ -43,6 +43,10 @@ export type AgentPresetSettingsKey =
   | 'crewRouteRepairCatalogFailed'
   | 'crewRouteRepairPartial'
   | 'crewRouteRepairFailed'
+  | 'crewRouteConfirmAction'
+  | 'crewRouteConfirmTitle'
+  | 'crewRouteConfirmDescription'
+  | 'crewRouteConfirmRunning'
   | 'crewChoiceRefused'
   | 'nav'
   | 'sectionIntro'
@@ -114,6 +118,10 @@ export const en: Record<AgentPresetSettingsKey, string> = {
   crewRouteRepairCatalogFailed: 'Could not load available routes: {message}',
   crewRouteRepairPartial: 'Some provider catalogs could not be read. Available routes remain selectable.',
   crewRouteRepairFailed: 'Could not change the route: {message}',
+  crewRouteConfirmAction: 'Confirm this route is usable again',
+  crewRouteConfirmTitle: 'Confirm a Crew role route',
+  crewRouteConfirmDescription: 'Clears the block on this role’s current route so it can be delegated again. This does not retry the failed task; ask the commander to continue the original subagent.',
+  crewRouteConfirmRunning: 'Confirming…',
   nav: 'Agent presets',
 
   setDefault: 'Set as new task default',
@@ -197,6 +205,10 @@ export const zh: Record<AgentPresetSettingsKey, string> = {
   crewRouteRepairCatalogFailed: '可用路由读取失败：{message}',
   crewRouteRepairPartial: '部分提供方目录读取失败，仍可选择已读取的路由。',
   crewRouteRepairFailed: '路由切换失败：{message}',
+  crewRouteConfirmAction: '确认该路由可再次使用',
+  crewRouteConfirmTitle: '确认 Crew 角色路由',
+  crewRouteConfirmDescription: '清除该角色当前路由上的阻断，使其可以再次被委派。不会自动重试失败任务；确认后请让指挥续作原子代理。',
+  crewRouteConfirmRunning: '确认中…',
   nav: 'Agent 预设',
 
   setDefault: '设为新任务默认',
@@ -281,6 +293,10 @@ export const ja = {
   crewRouteRepairCatalogFailed: '利用可能なルートを読み込めませんでした：{message}',
   crewRouteRepairPartial: '一部のプロバイダーカタログを読み取れませんでした。取得済みのルートは選択できます。',
   crewRouteRepairFailed: 'ルートを変更できませんでした：{message}',
+  crewRouteConfirmAction: 'このルートを再度使用できると確認',
+  crewRouteConfirmTitle: 'Crew ロールのルートを確認',
+  crewRouteConfirmDescription: 'このロールの現在のルートに対するブロックを解除し、再び委任できるようにします。失敗したタスクは自動再試行しません。確認後はコマンダーに元のサブエージェントの続行を依頼してください。',
+  crewRouteConfirmRunning: '確認中…',
   'nav': 'エージェントプリセット',
   'setDefault': '新しいタスクの既定に設定',
   'view': '設定を表示',
@@ -351,6 +367,10 @@ export const es = {
   crewRouteRepairCatalogFailed: 'No se pudieron cargar las rutas disponibles: {message}',
   crewRouteRepairPartial: 'No se pudieron leer algunos catálogos de proveedores. Las rutas disponibles siguen siendo seleccionables.',
   crewRouteRepairFailed: 'No se pudo cambiar la ruta: {message}',
+  crewRouteConfirmAction: 'Confirmar que esta ruta puede usarse de nuevo',
+  crewRouteConfirmTitle: 'Confirmar la ruta de un rol de Crew',
+  crewRouteConfirmDescription: 'Elimina el bloqueo de la ruta actual de este rol para que pueda delegarse otra vez. No reintenta la tarea fallida; pide al comandante que continúe el subagente original.',
+  crewRouteConfirmRunning: 'Confirmando…',
   nav: 'Ajustes preestablecidos del agente',
 
   setDefault: 'Establecer como nueva tarea predeterminada',
@@ -434,6 +454,10 @@ export const fr = {
   crewRouteRepairCatalogFailed: 'Impossible de charger les routes disponibles : {message}',
   crewRouteRepairPartial: 'Certains catalogues de fournisseurs n’ont pas pu être lus. Les routes disponibles restent sélectionnables.',
   crewRouteRepairFailed: 'Impossible de changer la route : {message}',
+  crewRouteConfirmAction: 'Confirmer que cette route est de nouveau utilisable',
+  crewRouteConfirmTitle: 'Confirmer la route d’un rôle Crew',
+  crewRouteConfirmDescription: 'Lève le blocage sur la route actuelle de ce rôle pour qu’il puisse de nouveau être délégué. La tâche échouée n’est pas relancée ; demandez ensuite au commandant de poursuivre le sous-agent d’origine.',
+  crewRouteConfirmRunning: 'Confirmation…',
   nav: "Préréglages d'agent",
 
   setDefault: 'Définir comme nouvelle tâche par défaut',
@@ -517,6 +541,10 @@ export const de = {
   crewRouteRepairCatalogFailed: 'Verfügbare Routen konnten nicht geladen werden: {message}',
   crewRouteRepairPartial: 'Einige Anbieterkataloge konnten nicht gelesen werden. Verfügbare Routen bleiben auswählbar.',
   crewRouteRepairFailed: 'Route konnte nicht gewechselt werden: {message}',
+  crewRouteConfirmAction: 'Bestätigen, dass diese Route wieder nutzbar ist',
+  crewRouteConfirmTitle: 'Route einer Crew-Rolle bestätigen',
+  crewRouteConfirmDescription: 'Hebt die Sperre für die aktuelle Route dieser Rolle auf, damit sie wieder delegiert werden kann. Die fehlgeschlagene Aufgabe wird nicht wiederholt; lass danach den ursprünglichen Subagenten durch den Commander fortsetzen.',
+  crewRouteConfirmRunning: 'Wird bestätigt…',
   nav: 'Agentenvoreinstellungen',
 
   setDefault: 'Als Standard für neue Aufgabe festlegen',
@@ -600,6 +628,10 @@ export const ru = {
   crewRouteRepairCatalogFailed: 'Не удалось загрузить доступные маршруты: {message}',
   crewRouteRepairPartial: 'Некоторые каталоги провайдеров не прочитаны. Доступные маршруты можно выбрать.',
   crewRouteRepairFailed: 'Не удалось сменить маршрут: {message}',
+  crewRouteConfirmAction: 'Подтвердить, что этот маршрут снова доступен',
+  crewRouteConfirmTitle: 'Подтвердить маршрут роли Crew',
+  crewRouteConfirmDescription: 'Снимает блокировку с текущего маршрута этой роли, чтобы ей снова можно было делегировать работу. Неудачная задача не перезапускается; после подтверждения попросите командира продолжить исходный субагент.',
+  crewRouteConfirmRunning: 'Подтверждение…',
   nav: 'Настройки агента',
 
   setDefault: 'Установить в качестве новой задачи по умолчанию',
@@ -683,6 +715,10 @@ export const pt = {
   crewRouteRepairCatalogFailed: 'Não foi possível carregar as rotas disponíveis: {message}',
   crewRouteRepairPartial: 'Alguns catálogos de provedores não puderam ser lidos. As rotas disponíveis continuam selecionáveis.',
   crewRouteRepairFailed: 'Não foi possível trocar a rota: {message}',
+  crewRouteConfirmAction: 'Confirmar que esta rota pode ser usada novamente',
+  crewRouteConfirmTitle: 'Confirmar a rota de um papel do Crew',
+  crewRouteConfirmDescription: 'Remove o bloqueio da rota atual deste papel para que ele possa ser delegado de novo. Não repete a tarefa que falhou; depois, peça ao comandante para continuar o subagente original.',
+  crewRouteConfirmRunning: 'Confirmando…',
   nav: 'Predefinições de agente',
 
   setDefault: 'Definir como nova tarefa padrão',

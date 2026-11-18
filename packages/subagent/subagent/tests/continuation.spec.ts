@@ -31,6 +31,7 @@ import type { SubagentPromptRequestId } from '../src/control-types.ts'
 import * as activationResults from '../src/activation.ts'
 import { requireLocalActivation } from '../src/activation.ts'
 import { establishCatalogChild, establishExternalCatalogChild } from '../src/catalog.ts'
+import { STRUCTURED_OUTPUT_TOOL } from '../src/structured.ts'
 import { TestSessionQuery } from './test-session-query.ts'
 import { loadStoredSession } from './persistence-helpers.ts'
 import {
@@ -2216,7 +2217,11 @@ describe('continuable review regressions', () => {
     }, { prepend: true })
     const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
     try {
-      await expect(started.result).resolves.toMatchObject({ stopReason: 'error' })
+      await expect(started.result).resolves.toMatchObject({
+        stopReason: 'error',
+        diagnostic: 'terminal observer failure',
+        failure: { message: 'terminal observer failure', code: 'UNKNOWN' },
+      })
     } finally {
       await started.dispose()
       await ctx.fiber.dispose()
@@ -4547,6 +4552,119 @@ describe('settlement reconciliation after a lost settlement', () => {
       `Background subagent ${childId} was stopped before it finished, `
       + 'by a person writing in its own session.\nIt left no closing message.',
     )
+  })
+
+  it('carries structured failure and child attribution through reconciliation', async () => {
+    const { ctx, parent } = await setup([])
+    const childId = SessionId('failed-before-notice-child')
+    const child = ctx.sessions.create(childId, { meta: { agentPreset: 'crew-worker' } })
+    child.append('request/header', {
+      reason: 'initial',
+      header: { config: { provider: 'mock', model: 'model-a', reasoningEffort: ReasoningEffortId('high') } },
+    })
+    child.append('turn/start', { turn: 1 })
+    child.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'quota exhausted', code: 'QUOTA' } } })
+    await ctx.sessions.flush(child)
+    establishCatalogChild(parent.session, child.header, { mode: 'continuable', label: 'Failed before notice' }, 'agent-1')
+
+    await subagentManager(ctx).reconcileResumedParent(parent)
+
+    await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+    const notice = parent.session.snapshotEvents().find(event => event.type === 'user/message'
+      && event.data.source.kind === 'subagent-settled' && event.data.source.senderSessionId === childId)
+    expect(notice?.type === 'user/message' ? notice.data.source : undefined).toMatchObject({
+      agentPreset: 'crew-worker',
+      modelRoute: { provider: 'mock', model: 'model-a', reasoningEffort: 'high' },
+      failure: { message: 'quota exhausted', code: 'QUOTA' },
+    })
+  })
+
+  it('recovers structured output and ordered tool activity through reconciliation', async () => {
+    const { ctx, parent } = await setup([])
+    const childId = SessionId('structured-before-notice-child')
+    const child = ctx.sessions.create(childId)
+    child.append('turn/start', { turn: 1 })
+    child.append('tool/call', { turn: 1, step: 1, callId: ToolCallId('read'), name: 'read', arguments: '{}' })
+    child.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'tool', id: brandString<MessageId>('read-result'), toolCallId: ToolCallId('read'),
+        content: [{ type: 'text', text: 'read' }], source: { kind: 'tool', callId: ToolCallId('read') },
+      },
+    }, { surfaceOp: 'append' })
+    child.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: ToolCallId('capture'),
+      name: STRUCTURED_OUTPUT_TOOL,
+      arguments: JSON.stringify({ answer: 42 }),
+    })
+    child.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'tool', id: brandString<MessageId>('capture-result'), toolCallId: ToolCallId('capture'),
+        content: [{ type: 'text', text: 'Structured output recorded.' }],
+        source: { kind: 'tool', callId: ToolCallId('capture') },
+      },
+    }, { surfaceOp: 'append' })
+    child.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await ctx.sessions.flush(child)
+    establishCatalogChild(parent.session, child.header, { mode: 'continuable', label: 'Structured before notice' }, 'agent-1')
+
+    await subagentManager(ctx).reconcileResumedParent(parent)
+
+    await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+    const notice = parent.session.snapshotEvents().find(event => event.type === 'user/message'
+      && event.data.source.kind === 'subagent-settled' && event.data.source.senderSessionId === childId)
+    expect(notice?.type === 'user/message' ? notice.data.source : undefined).toMatchObject({
+      structured: { answer: 42 },
+      toolNames: ['read', STRUCTURED_OUTPUT_TOOL],
+      attemptedToolNames: ['read', STRUCTURED_OUTPUT_TOOL],
+    })
+  })
+
+  it('does not report a previous epoch capture as the current epoch result', async () => {
+    const { ctx, parent } = await setup([])
+    const childId = SessionId('two-epoch-structured-child')
+    const child = ctx.sessions.create(childId)
+    // Epoch 1: a reviewer submission the parent already received a notice for.
+    child.append('turn/start', { turn: 1 })
+    child.append('tool/call', {
+      turn: 1, step: 1, callId: ToolCallId('pass'), name: STRUCTURED_OUTPUT_TOOL,
+      arguments: JSON.stringify({ verdict: 'PASS' }),
+    })
+    child.append('tool/result', {
+      turn: 1, step: 1,
+      message: {
+        role: 'tool', id: brandString<MessageId>('pass-result'), toolCallId: ToolCallId('pass'),
+        content: [{ type: 'text', text: 'Structured output recorded.' }],
+        source: { kind: 'tool', callId: ToolCallId('pass') },
+      },
+    }, { surfaceOp: 'append' })
+    child.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    // The resume boundary a cold restore writes before epoch 2 can run.
+    child.append('session/end-seed', {})
+    // Epoch 2: the work that was still running when the process died.
+    child.append('turn/start', { turn: 2 })
+    child.append('turn/end', { turn: 2, reason: { kind: 'error', error: { message: 'quota', code: 'QUOTA' } } })
+    await ctx.sessions.flush(child)
+    establishCatalogChild(parent.session, child.header, { mode: 'continuable', label: 'Two epochs' }, 'agent-1')
+
+    await subagentManager(ctx).reconcileResumedParent(parent)
+
+    await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+    const notice = parent.session.snapshotEvents().find(event => event.type === 'user/message'
+      && event.data.source.kind === 'subagent-settled' && event.data.source.senderSessionId === childId)
+    const source = notice?.type === 'user/message' ? notice.data.source : undefined
+    // The previous epoch's PASS must not ride the current epoch's notice: a
+    // crew consumer reads the structured capture as this round's verdict. The
+    // `subagent-settled` source is one member of a merge-extensible union, so
+    // the field is read only after narrowing to that kind.
+    const structured = source?.kind === 'subagent-settled' ? source.structured : undefined
+    expect(structured).toBeUndefined()
+    expect(source).toMatchObject({ stopReason: 'error', failure: { message: 'quota', code: 'QUOTA' } })
   })
 
   it('does not repeat a settlement the parent already received', async () => {

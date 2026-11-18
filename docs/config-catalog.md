@@ -4110,7 +4110,7 @@ export type JournalMode = 'wal' | 'delete' | 'truncate' | 'persist'
 
 - `inject`: `workingDirectory` · `sessionProjections`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/subagent/subagent/src/index.ts:187`](../packages/subagent/subagent/src/index.ts)
+- `source`: [`packages/subagent/subagent/src/index.ts:192`](../packages/subagent/subagent/src/index.ts)
 
 ```ts config-catalog
 /** Host configuration for continuable subagent capacity. */
@@ -5034,7 +5034,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-subagent`
 
 - `inject`: `tools` · `subagents` · `systemPrompt` · `sessionProjections` · `sessions`
-- `refs`: [`AgentOptions`](subsystems/core.md)
+- `refs`: [`AgentOptions`](subsystems/core.md) · [`ObjectJsonSchema`](../packages/core/tools/src/index.ts)
 - `source`: [`packages/subagent/tool-subagent/src/index.ts:58`](../packages/subagent/tool-subagent/src/index.ts)
 
 ```ts config-catalog
@@ -5072,6 +5072,8 @@ export interface Config extends PresetSelectionConfig {
    * Agent options applied to every child; omitted fields use child-loop defaults.
    */
   agentOptions?: AgentOptions
+  /** Object-rooted result schema requested from a backend that supports structured output. */
+  outputSchema?: ObjectJsonSchema | undefined
   /**
    * Model-facing role-specific guidance appended to the provider's delegation
    * description. Keep the provider-owned context and lifecycle facts intact.

@@ -52,6 +52,7 @@ kind: "package-reference"
 | `modelSelectionSettings` | `false` | 为每个顶层 Session 读取宿主的精确路由授权偏好；常驻 preset 观察匹配 Session，直接 Agent setup 则显式传入其 Session；要求提供方支持 `agentOptions` |
 | `routeSettingsNamespace` | — | 每次调用都读取指定宿主路由设置命名空间，作为本实例的子级基线路由；由该命名空间路由的子会话会记下这一点，在父 Session 已加载时于后续请求重新解析，并在父 Session 未加载时保留已持久化路由，因此设置改动既不需要重建定义也不需要重启。跟随该设置的子会话正在运行时，写入该命名空间会被拒绝。配置的 `agentOptions` 保留为其下方的兜底；要求组合中存在入口 id 指向同一命名空间的路由设置行，且提供方支持 `agentOptions` |
 | `agentOptions` | — | 配置的子级 `provider`、`model`、适配器所有的 `reasoningEffort` 与正整数 `maxTokens` 默认值；要求提供方支持 `agentOptions`，并会覆盖提供方持有的路由默认值 |
+| `outputSchema` | — | 可选的对象根 JSON Schema，用于子级结构化结果；Loader 与直接 apply 都按共享对象 schema 规则校验，委派会将其传给 `startActivation`，不支持 `outputSchema` 能力的提供方会拒绝它 |
 | `agentPreset` | — | 独立子级 preset 的默认 id；要求进程内 spawn |
 | `allowedAgentPresets` | — | 非空 preset-id 白名单，作为模型可选的 `agent_preset` 枚举；与 `agentPreset` 同时配置时必须包含后者 |
 | `maxDepth` | Host 设置（`1`） | 绝对委派深度上限（`0` 禁止委派）；`'provider-managed'` 不向进程外提供方发送上限 |
@@ -108,6 +109,8 @@ kind: "package-reference"
 ### Activation 所有权
 
 工具调用 `ctx.subagents.startActivation()`，并选择向父任务交付。运行时拥有启动取消、执行、结果汇报与清理。启动失败产生出错的工具结果。启动前的拒绝都带 code：缺少调用方 Agent、`llm` 服务或有效的父级路由时抛出 `ToolContextUnavailableError`；路由字段为空或未成对提供时抛出 `ToolArgsError`；`SubagentError` 报告选择被禁用（`MODEL_SELECTION_DISABLED`、`PRESET_SELECTION_DISABLED`）、preset 不在允许列表中（`PRESET_NOT_ALLOWED`）、会话未授权该路由（`MODEL_ROUTE_NOT_ALLOWED`）、发现查询的 LLM 提供方未注册（`LLM_PROVIDER_NOT_FOUND`），或路由预检期间提供方被替换（`PROVIDER_CHANGED`）。发布后的失败通过完成通知到达，运行时保留诊断和部分输出。
+
+路由预检在适配器接受或拒绝后，都通过 `subagent/route-preflighted` 以工具执行 token 报告本次尝试的确切路由。若在适配器预检之前解析失败，则不发送该事件。`startActivation()` 返回且目录已提交后，工具以同一 token 和返回的 child id 发送 `subagent/materialized`。
 
 ### 结果确认
 

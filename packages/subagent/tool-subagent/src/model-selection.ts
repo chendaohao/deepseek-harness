@@ -168,6 +168,21 @@ export function hasConfiguredLlmSelection(options: AgentOptions | undefined): bo
 }
 
 /**
+ * The exact child route presented to one preflight, whether the adapter accepted
+ * or rejected it. `reasoningEffort` stays absent when the request carries no
+ * explicit effort and does not inherit one, so an attribution that reads this
+ * value cannot claim an effort the request never had.
+ */
+export interface PreflightedChildRoute {
+  /** Provider the preflight resolved. */
+  readonly provider: string
+  /** Exact model the preflight resolved. */
+  readonly model: string
+  /** Effort the preflight resolved, absent when the adapter default applies. */
+  readonly reasoningEffort?: ReasoningEffortId | undefined
+}
+
+/**
  * Resolve an effective child route through its live adapter before the child is
  * created. The LLM runtime owns provider lookup, exact-model metadata, effort
  * validation, and adapter defaults.
@@ -178,6 +193,10 @@ export function hasConfiguredLlmSelection(options: AgentOptions | undefined): bo
  * @param requested - Per-child options after request/config merging.
  * @param signal - Tool-call cancellation signal.
  * @param inheritParentReasoningEffort - Whether an omitted effort may inherit from the parent route; false for explicit model selection.
+ * @param onSettled - Exact-route observer invoked after the adapter accepts or rejects
+ *   preflight; omitted when route resolution prevents that call.
+ * @returns the exact route this preflight validated, which is the only route a
+ *   caller may attribute a later failure to.
  */
 export async function preflightChildLlmRoute(
   llm: LlmRuntime,
@@ -185,7 +204,8 @@ export async function preflightChildLlmRoute(
   requested: AgentOptions | undefined,
   signal: AbortSignal,
   inheritParentReasoningEffort = true,
-): Promise<void> {
+  onSettled?: (route: PreflightedChildRoute) => void,
+): Promise<PreflightedChildRoute> {
   const provider = requested?.provider ?? parentOptions.provider
   const model = requested?.model ?? parentOptions.model
   if (provider === undefined || model === undefined) {
@@ -194,9 +214,19 @@ export async function preflightChildLlmRoute(
   const routeChanged = provider !== parentOptions.provider || model !== parentOptions.model
   const reasoningEffort = requested?.reasoningEffort
     ?? (inheritParentReasoningEffort && !routeChanged ? parentOptions.reasoningEffort : undefined)
-  await llm.preflightCall({
+  const route: PreflightedChildRoute = {
     provider,
     model,
     ...reasoningEffort === undefined ? {} : { reasoningEffort },
-  }, signal)
+  }
+  try {
+    await llm.preflightCall({
+      provider,
+      model,
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+    }, signal)
+  } finally {
+    onSettled?.(route)
+  }
+  return route
 }

@@ -146,7 +146,7 @@ function appliedText(
  */
 export function AgentPresetLabel({
   sessionId, useSessions, useAgentPresets, useCrewRoutes, load, loadCrewRoutes,
-  loadCrewRouteCatalog, replaceCrewRole, t,
+  loadCrewRouteCatalog, replaceCrewRole, confirmCrewRoleRoute, t,
 }: AgentPresetLabelProps) {
   const preset = useSessions((state) => {
     const value = state.byId[sessionId]?.projectionValues?.agentPreset
@@ -212,6 +212,10 @@ export function AgentPresetLabel({
       id: 'repair',
       label: t('crewRouteRepairAction'),
     })
+  } else if (crew.status === 'ready-without-routes' && (crew.recoveryRequired?.length ?? 0) > 0) {
+    // No recorded combination means no per-role route to change, so the only
+    // recovery left is confirming a blocked role's own default route again.
+    entries.push({ id: 'repair', label: t('crewRouteConfirmAction') })
   }
   if (presentation.retry) entries.push({ id: 'retry', label: t('crewRoutesRetry') })
   const actionable = entries.length > 0
@@ -237,7 +241,12 @@ export function AgentPresetLabel({
               if (id === 'repair') {
                 const generation = nextRepairGeneration.current + 1
                 nextRepairGeneration.current = generation
-                setRepairGeneration(generation)
+                // Read recovery state at the action, not only when the header mounted.
+                void loadCrewRoutes().then(() => {
+                  if (nextRepairGeneration.current === generation) setRepairGeneration(generation)
+                }, (_readFailed: unknown) => {
+                  // The controller publishes the rejected read as its visible error state.
+                })
               } else void loadCrewRoutes()
             }}
             align="start"
@@ -264,10 +273,12 @@ export function AgentPresetLabel({
             <span className={css.label} role="img" aria-label={presentation.label} tabIndex={0}>{chip}</span>
           </Tooltip>
         )}
-      {repairGeneration !== undefined && crew.status === 'ready-with-routes'
+      {repairGeneration !== undefined
+        && (crew.status === 'ready-with-routes' || crew.status === 'ready-without-routes')
         ? (
           <CrewRouteRepairDialog
-            routes={crew.routes}
+            routes={crew.status === 'ready-with-routes' ? crew.routes : null}
+            recoveryRequired={crew.recoveryRequired ?? []}
             onClose={() => {
               // A completion belongs to the opening that started it. It must
               // not close a dialog opened after that request's dialog closed.
@@ -275,6 +286,7 @@ export function AgentPresetLabel({
             }}
             loadCrewRouteCatalog={loadCrewRouteCatalog}
             replaceCrewRole={replaceCrewRole}
+            confirmCrewRoleRoute={confirmCrewRoleRoute}
             t={t}
           />
         )

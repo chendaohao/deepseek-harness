@@ -13,7 +13,8 @@ import { ToolCallId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import * as LlmRetry from '@deepseek-ai/dsh-llm-retry'
+import { defineContentToolFixture, executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
@@ -55,12 +56,14 @@ interface Stack {
  * @param root - persistence root shared across process lifetimes.
  * @param route - the stored worker route this process starts with.
  * @param withModelSelection - also expose model-facing route selection.
+ * @param script - optional adapter responses; defaults to successful replies.
  * @returns the context, the scripted adapter, and the editable setting.
  */
 async function mountStack(
   root: string,
   route: { provider: string; model: string; reasoningEffort: string },
   withModelSelection = false,
+  script?: ConstructorParameters<typeof MockAdapter>[0],
 ): Promise<Stack> {
   const ctx = new Context()
   await ctx.plugin(SubagentRouteSettingsRegistry)
@@ -81,7 +84,7 @@ async function mountStack(
       allowedModels: [{ provider: 'alpha', model: 'selected-model' }],
     })
   }
-  const adapter = new MockAdapter(Array.from({ length: 6 }, () => textResponse('done')), REASONING)
+  const adapter = new MockAdapter(script ?? Array.from({ length: 6 }, () => textResponse('done')), REASONING)
   ctx.llm.registerAdapter(['mock', 'alpha'], adapter)
   return { ctx, adapter, live }
 }
@@ -283,5 +286,83 @@ describe('worker-route re-resolution', () => {
       event.type === 'user/message' && event.data.source.kind === 'model-selection')
     expect(notices).toHaveLength(1)
     await ctx.fiber.dispose()
+  }, TEST_TIMEOUT_MS)
+
+  it('resumes a quota-failed child on a replacement route without automatic retry', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-worker-route-quota-'))
+    roots.push(root)
+    const { ctx, adapter, live } = await mountStack(
+      root,
+      { provider: 'mock', model: 'model-a', reasoningEffort: 'high' },
+      false,
+      [
+        [{
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'QUOTA', message: 'upstream 1005/exceed quota limit' } },
+        }],
+        ...Array.from({ length: 5 }, () => textResponse('done')),
+      ],
+    )
+    try {
+      await ctx.plugin(LlmRetry)
+      await installTool(ctx)
+      const parent = await createParent(ctx)
+      ctx.effect(() => ctx.tools.register(defineContentToolFixture({
+        name: 'readonly_probe',
+        description: 'Read-only probe used to check the parent after a child failure.',
+        parameters: {},
+        execute: () => Promise.resolve([{ type: 'text', text: 'parent-alive' }]),
+      })), 'worker-route-test: readonly probe')
+
+      const childId = await delegate(ctx, parent)
+      await vi.waitFor(() => { expect(ctx.agents.get(childId)).toBeUndefined() }, { timeout: 10_000 })
+      await parent.whenIdle()
+      await ctx.sessions.flush(parent.session)
+
+      // The failure and its settlement have both fully settled. Nothing retried
+      // the child or selected a replacement route behind the parent's back.
+      expect(requestsFor(adapter, childId)).toHaveLength(1)
+      expect(requestsFor(adapter, childId)[0]).toMatchObject({ provider: 'mock', model: 'model-a' })
+      const failedChild = await loadStoredSession(ctx.sessionPersistence, childId)
+      expect(failedChild.events.filter(event => event.type === 'model/selection')).toEqual([])
+      const failedParent = await loadStoredSession(ctx.sessionPersistence, parent.id)
+      const settlement = failedParent.events.find(event =>
+        event.type === 'user/message'
+        && event.data.source.kind === 'subagent-settled'
+        && event.data.source.senderSessionId === childId)
+      const settlementText = settlement?.type === 'user/message'
+        ? settlement.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+        : ''
+      expect(settlementText).toContain('failed before it finished')
+      expect(settlementText).toContain('upstream 1005/exceed quota limit (QUOTA)')
+      const settlementSource = settlement?.type === 'user/message' ? settlement.data.source : undefined
+      expect(settlementSource).toMatchObject({
+        failure: { message: 'upstream 1005/exceed quota limit', code: 'QUOTA' },
+        modelRoute: { provider: 'mock', model: 'model-a', reasoningEffort: 'high' },
+      })
+
+      expect(ctx.agents.get(parent.id)).toBe(parent)
+      const probe = await executeModelToolFixture(ctx, {
+        signal: new AbortController().signal,
+        callId: ToolCallId('call-parent-readonly-after-quota'),
+        name: 'readonly_probe',
+        arguments: {},
+        agent: parent,
+      })
+      expect(probe).toMatchObject({ isError: false, value: [{ type: 'text', text: 'parent-alive' }] })
+
+      await live.update({ provider: 'alpha', model: 'model-b', reasoningEffort: 'low' })
+      await continueChild(ctx, parent, childId, adapter)
+      await parent.whenIdle()
+
+      const requests = requestsFor(adapter, childId)
+      expect(requests).toHaveLength(2)
+      expect(requests[1]).toMatchObject({ provider: 'alpha', model: 'model-b', reasoningEffort: 'low' })
+      const recoveredChild = await loadStoredSession(ctx.sessionPersistence, childId)
+      expect(recoveredChild.events.filter(event => event.type === 'model/selection').at(-1)?.data)
+        .toMatchObject({ provider: 'alpha', model: 'model-b', reasoningEffort: 'low' })
+    } finally {
+      await ctx.fiber.dispose()
+    }
   }, TEST_TIMEOUT_MS)
 })

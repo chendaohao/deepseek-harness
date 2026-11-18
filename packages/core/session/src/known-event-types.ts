@@ -33,6 +33,8 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'compaction/prune',
   'compaction/start',
   'compaction/summary',
+  'crew/route-confirmed',
+  'crew/route-failed',
   'crew/route-replaced',
   'crew/routes-selected',
   'crew/run-budget-exceeded',

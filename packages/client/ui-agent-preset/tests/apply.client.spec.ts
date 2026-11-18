@@ -1171,6 +1171,7 @@ describe('ui-agent-preset apply', () => {
               { role: 'reviewer' as const, provider: 'deepseek', model: 'reviewer-model', reasoningEffort: 'low' },
             ],
             replaced: [],
+            recoveryRequired: [],
           },
         })
       },
@@ -1196,6 +1197,7 @@ describe('ui-agent-preset apply', () => {
         { role: 'planner', provider: 'deepseek', model: 'planner-model', reasoningEffort: 'medium' },
         { role: 'reviewer', provider: 'deepseek', model: 'reviewer-model', reasoningEffort: 'low' },
       ],
+      recoveryRequired: [],
     })
 
     await fiber.dispose()

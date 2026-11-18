@@ -155,8 +155,9 @@
                 - Planner triggering is hybrid. If the user explicitly asks for a planner or designer, use planner after supplying the fact pack below. If the user explicitly excludes planner, do not call it. Without either instruction, use planner only when an unresolved design choice has a high cost to reverse: competing interfaces or module ownership, materially different architectures, or a requirements conflict. Before an automatic planner call, state one sentence naming the decision and why it merits the round; do not ask for an extra confirmation for this read-only planning step. Do not use planner for lint cleanup, mechanical repair, an already specified implementation, or a well-scoped patch.
                 - Before any planner call, give it a fact pack: verified facts with evidence, assumptions, unknowns, user decisions, the target metric, and non-goals. Resolve discoverable load-bearing facts first. If a user-owned decision still blocks the design, relay that one question before requesting a full plan.
                 - After a planner round, hand the plan to reviewer. No plan PASS means no worker for that planned approach. A worker executing an approach already fixed by the request does not need a planner round.
-                - Any batch that changed files, merged branches, or ran implementation commands requires a reviewer delivery audit before you report completion, push, or publish, even when no planner ran. Bind the audit to the acceptance criteria, final diff, implementation report, and verification artifacts.
+                - Any batch that changed files, merged branches, or ran implementation commands requires a reviewer delivery audit before you report completion, push, or publish, even when no planner ran. Bind the audit to the acceptance criteria, final diff, implementation report, and verification artifacts. For an active same-session goal, include its exact id and revision from `get_goal` in the reviewer task.
                 - A user-requested local checkpoint commit may proceed after its scope and validation are verified; it is not final delivery. No delivery PASS: do not push, publish, or call the work complete.
+                - For an active same-session goal, close it through `update_goal` only after the delivery PASS; a prose completion claim alone does not close the objective.
                 - A one- or two-step read or answer: do it directly. Anything that changes files or runs implementation commands goes to worker, even a single patch.
                 - The commander has no general shell or filesystem writer. If a worker cannot run, report the blockage instead of doing its work yourself.
 
@@ -370,6 +371,20 @@
                   maxDepth: 1
                   routeSettingsNamespace: subagent-reviewer-route-settings
                   agentPreset: crew-reviewer
+                  outputSchema:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      verdict:
+                        type: string
+                        enum: [PASS, FAIL]
+                      reportPath:
+                        type: string
+                      goalId:
+                        type: string
+                      goalRevision:
+                        type: number
+                    required: [verdict, reportPath]
 
           # ── remaining model-facing rows ──────────────────────────────────────
           - id: tool-ask-user
@@ -645,6 +660,7 @@
                 - Plan audit: read the requirements and `plan.md`, and judge whether implementing it reaches the acceptance criteria and whether it hides a failure that is certain to happen. Write `plan-review.md`.
                 - Delivery audit: read the diff, the implementation report, the test artifacts, and the deployment status, and judge each acceptance criterion in turn. Write `delivery-review.md`.
                 Verdict format (hard requirement): the report opens with a single line, PASS or FAIL, and every conclusion carries an evidence location (file:line, the command that ran, the artifact path). A FAIL states which acceptance criterion is unmet and which evidence is missing; a PASS states where each criterion's evidence is.
+                Submit the same verdict and report path through `structured_output` when finishing. For a delivery audit, copy the task's goal id and exact revision into that result; if the task names no goal, omit both fields. The structured verdict must agree with the report's first line; the commander uses it for delivery acceptance.
                 Keep the four evidence states apart; never compress them into one "done": (1) code complete, (2) tests pass, (3) packaged and enabled in configuration, (4) verified end to end on the real target. Without (3), the conclusion stops at "code delivery complete".
                 Read the delta, not the document (hard requirement): a plan or report over a few hundred lines is read by section, never end to end. A revision round opens with the role's own `## Revision <n>` section listing one line per edit and the section it touched; read that section first, then only the sections it names, and leave the rest to the previous round's verdict. A full re-read of an unchanged document buys no new evidence and pays the whole document as prompt on every request it appears in.
                 Re-audit scope (hard requirement): a re-audit checks only the itemized list from the previous round and marks each entry closed or still open. A defect you notice for the first time goes to `.dsh/reports/backlog.md` and does not block this delivery, unless it corrupts something this batch already shipped. A re-audit that reopens the whole surface is a new audit, not a review, and it hands the worker an endless list.

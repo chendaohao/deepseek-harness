@@ -25,6 +25,7 @@ import { apply as applyAgentPreset, inject as agentPresetInject } from '../src/c
 import type { AgentPresetSettingsState } from '../src/client/settings-store.ts'
 import type { AgentPresetSeatState } from '../src/client/seat-store.ts'
 import type { CrewRoutesState } from '../src/client/crew-routes-view.ts'
+import { CrewRoutesViewController } from '../src/client/crew-routes-view.ts'
 import type { CrewRouteCatalogOutcome, CrewRouteRepairOutcome } from '../src/client/CrewRouteRepairDialog.tsx'
 import { en } from '../src/client/locales.ts'
 
@@ -142,18 +143,20 @@ function renderLabel(
   const loadCrewRoutes = vi.fn(() => Promise.resolve())
   const loadCrewRouteCatalog = vi.fn(async (): Promise<CrewRouteCatalogOutcome> => ({ ok: true, value: CATALOG }))
   const replaceCrewRole = vi.fn(async (): Promise<CrewRouteRepairOutcome> => ({ ok: true }))
+  const confirmCrewRoleRoute = vi.fn(async (): Promise<CrewRouteRepairOutcome> => ({ ok: true }))
   const view = render(<AgentPresetLabel {...({
     load,
     loadCrewRoutes,
     loadCrewRouteCatalog,
     replaceCrewRole,
+    confirmCrewRoleRoute,
     sessionId: 's1',
     useSessions: bindSnapshotSelector(sessions),
     useAgentPresets: bindSnapshotSelector(store),
     useCrewRoutes: bindSnapshotSelector(crewRoutes),
     t: translate,
   } as AgentPresetLabelProps)} />)
-  return { load, loadCrewRoutes, loadCrewRouteCatalog, replaceCrewRole, crewRoutes, view }
+  return { load, loadCrewRoutes, loadCrewRouteCatalog, replaceCrewRole, confirmCrewRoleRoute, crewRoutes, view }
 }
 
 /** Narrow the registry's erased inject payload without an unknown cast. */
@@ -698,6 +701,7 @@ const RECORDED: Extract<CrewRoutesState, { status: 'ready-with-routes' }> = {
     { role: 'planner', provider: 'deepseek', model: 'planner-model', reasoningEffort: 'medium' },
     { role: 'reviewer', provider: 'deepseek', model: 'reviewer-model', reasoningEffort: 'low' },
   ],
+  recoveryRequired: [],
 }
 
 /** The three bubble lines a recorded combination produces. */
@@ -906,6 +910,45 @@ describe('the Crew route repair dialog', () => {
       .toEqual(['deepseek', 'WorkBuddy Cloud · workbuddy'])
   })
 
+  it('allows same-route recovery only for the role waiting for recovery', async () => {
+    const { replaceCrewRole } = renderLabel(CREW_SESSION, {}, { ...RECORDED, recoveryRequired: ['worker'] })
+    openRepair()
+
+    const confirm = await screen.findByRole('button', { name: en.crewRouteRepairConfirm })
+    expect(confirm).toHaveProperty('disabled', false)
+    fireEvent.change(screen.getByLabelText(en.crewRouteRepairRole), { target: { value: 'planner' } })
+    expect(confirm).toHaveProperty('disabled', true)
+
+    fireEvent.change(screen.getByLabelText(en.crewRouteRepairRole), { target: { value: 'worker' } })
+    fireEvent.click(confirm)
+    await waitFor(() => {
+      expect(replaceCrewRole).toHaveBeenCalledWith('worker', {
+        provider: 'deepseek', model: 'worker-model', reasoningEffort: 'high',
+      })
+    })
+  })
+
+  it('reloads recovery state when the repair action opens', async () => {
+    const test = renderLabel(CREW_SESSION, {}, RECORDED)
+    test.loadCrewRoutes.mockImplementation(async () => {
+      test.crewRoutes.set({ ...RECORDED, recoveryRequired: ['worker'] })
+    })
+    openRepair()
+
+    const confirm = await screen.findByRole('button', { name: en.crewRouteRepairConfirm })
+    expect(confirm).toHaveProperty('disabled', false)
+    expect(test.loadCrewRoutes).toHaveBeenCalled()
+  })
+
+  it('does not open repair or leave an unhandled rejection when the refresh fails', async () => {
+    const test = renderLabel(CREW_SESSION, {}, RECORDED)
+    test.loadCrewRoutes.mockRejectedValueOnce(new Error('offline'))
+    openRepair()
+
+    await waitFor(() => { expect(test.loadCrewRoutes).toHaveBeenCalled() })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
   it('replaces only the selected role with the chosen catalog route', async () => {
     const { replaceCrewRole } = renderLabel(CREW_SESSION, {}, RECORDED)
     openRepair()
@@ -965,5 +1008,45 @@ describe('the Crew route repair dialog', () => {
     fireEvent.click(screen.getByRole('button', { name: en.crewRoutesRetry }))
     expect(await screen.findByLabelText(en.crewRouteRepairProvider)).toBeTruthy()
     expect(loadCrewRouteCatalog).toHaveBeenCalledTimes(2)
+  })
+})
+
+it('publishes a rejected formation read as a visible error snapshot', async () => {
+  const ctx = new Context()
+  ctx.provide('remote.crewFormation', { view: () => Promise.reject(new Error('offline')) } as never)
+  const controller = new CrewRoutesViewController(ctx)
+  await controller.load(SessionId('s1'))
+  expect(controller.store.getSnapshot()).toEqual({ status: 'error', message: 'offline' })
+  controller.stop()
+  await ctx.fiber.dispose()
+})
+
+describe('the Crew route confirmation for a session without recorded routes', () => {
+  const UNRECORDED: Extract<CrewRoutesState, { status: 'ready-without-routes' }> = {
+    status: 'ready-without-routes',
+    recoveryRequired: ['planner'],
+  }
+
+  it('offers confirmation instead of a route change and confirms only a role', async () => {
+    const { confirmCrewRoleRoute, replaceCrewRole } = renderLabel(CREW_SESSION, {}, UNRECORDED)
+
+    fireEvent.click(screen.getByRole('button', { name: translate('crewRoutesUnapplied') }))
+    fireEvent.click(screen.getByRole('menuitem', { name: en.crewRouteConfirmAction }))
+
+    const confirm = await screen.findByRole('button', { name: en.crewRouteConfirmAction })
+    fireEvent.change(screen.getByLabelText(en.crewRouteRepairRole), { target: { value: 'planner' } })
+    fireEvent.click(confirm)
+
+    await waitFor(() => { expect(confirmCrewRoleRoute).toHaveBeenCalledWith('planner') })
+    expect(replaceCrewRole).not.toHaveBeenCalled()
+  })
+
+  it('offers no action when no role needs recovery', () => {
+    renderLabel(CREW_SESSION, {}, { status: 'ready-without-routes', recoveryRequired: [] })
+
+    // Without an action the chip is an explain-only img rather than a menu
+    // button, so there is nothing to open and nothing to confirm.
+    expect(screen.queryByRole('button', { name: translate('crewRoutesUnapplied') })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: en.crewRouteConfirmAction })).toBeNull()
   })
 })

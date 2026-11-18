@@ -86,8 +86,30 @@
       }
     },
     {
-      "type": "crew/run-budget-exceeded",
+      "type": "crew/route-failed",
       "seq": 8,
+      "time": 0,
+      "data": {
+        "role": "worker",
+        "route": {
+          "provider": "deepseek-official",
+          "model": "deepseek-v4-pro",
+          "reasoningEffort": "high"
+        },
+        "code": "QUOTA"
+      }
+    },
+    {
+      "type": "crew/route-confirmed",
+      "seq": 9,
+      "time": 0,
+      "data": {
+        "role": "worker"
+      }
+    },
+    {
+      "type": "crew/run-budget-exceeded",
+      "seq": 10,
       "time": 0,
       "data": {
         "turn": 1,
@@ -98,7 +120,7 @@
     },
     {
       "type": "step/start",
-      "seq": 9,
+      "seq": 11,
       "time": 0,
       "data": {
         "turn": 1,
@@ -107,7 +129,7 @@
     },
     {
       "type": "system/message",
-      "seq": 10,
+      "seq": 12,
       "time": 0,
       "data": {
         "turn": 1,
@@ -130,7 +152,7 @@
     },
     {
       "type": "user/message",
-      "seq": 11,
+      "seq": 13,
       "time": 0,
       "data": {
         "content": [
@@ -149,13 +171,13 @@
     },
     {
       "type": "user/message",
-      "seq": 12,
+      "seq": 14,
       "time": 0,
       "data": {
         "content": [
           {
             "type": "text",
-            "text": "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nCurrent working directory: \"{{cwd}}\".\n\nCurrent DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.\n\nApproval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
+            "text": "<system-reminder>\nThe following information describes your current session:\n\nCurrent working directory: \"{{cwd}}\".\n\nCurrent DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.\n\nApproval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`).\n</system-reminder>"
           }
         ],
         "source": {
@@ -183,7 +205,7 @@
     },
     {
       "type": "request/header",
-      "seq": 13,
+      "seq": 15,
       "time": 0,
       "data": {
         "header": {
@@ -213,7 +235,7 @@
     },
     {
       "type": "request/context",
-      "seq": 14,
+      "seq": 16,
       "time": 0,
       "data": {
         "provider": "deepseek-official",
@@ -222,13 +244,59 @@
       }
     },
     {
+      "type": "user/message",
+      "seq": 17,
+      "time": 0,
+      "data": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Background subagent snapshot-worker failed before it finished."
+          }
+        ],
+        "source": {
+          "kind": "subagent-settled",
+          "form": "notice",
+          "summary": "Background subagent snapshot-worker failed before it finished.",
+          "stopReason": "error",
+          "senderSessionId": "snapshot-settled-child",
+          "agentPreset": "crew-worker",
+          "modelRoute": {
+            "provider": "workbuddy",
+            "model": "deepseek-v4.1-flash",
+            "reasoningEffort": "max"
+          },
+          "failure": {
+            "message": "upstream quota exhausted",
+            "code": "QUOTA"
+          },
+          "structured": {
+            "outcome": "failed",
+            "reportPath": "reports/snapshot-worker.md"
+          },
+          "toolNames": [
+            "read",
+            "grep"
+          ],
+          "attemptedToolNames": [
+            "read",
+            "grep",
+            "bash"
+          ]
+        },
+        "role": "user",
+        "id": "{{messageId}}"
+      },
+      "surfaceOp": "append"
+    },
+    {
       "type": "session/title",
-      "seq": 15,
+      "seq": 18,
       "time": 0,
       "data": {
         "title": "Reply with exactly CREW_EVENTS_OK and",
         "messageSeqs": [
-          11
+          13
         ],
         "source": {
           "kind": "fallback"
@@ -237,7 +305,7 @@
     },
     {
       "type": "assistant/message",
-      "seq": 16,
+      "seq": 19,
       "time": 0,
       "data": {
         "turn": 1,
@@ -345,7 +413,7 @@
     },
     {
       "type": "step/end",
-      "seq": 17,
+      "seq": 20,
       "time": 0,
       "data": {
         "turn": 1,
@@ -354,7 +422,7 @@
     },
     {
       "type": "turn/end",
-      "seq": 18,
+      "seq": 21,
       "time": 0,
       "data": {
         "turn": 1,
@@ -489,8 +557,42 @@
       "payload": {
         "sessionId": "{{session:1}}",
         "event": {
-          "type": "crew/run-budget-exceeded",
+          "type": "crew/route-failed",
           "seq": 8,
+          "time": 0,
+          "data": {
+            "role": "worker",
+            "route": {
+              "provider": "deepseek-official",
+              "model": "deepseek-v4-pro",
+              "reasoningEffort": "high"
+            },
+            "code": "QUOTA"
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session:1}}",
+        "event": {
+          "type": "crew/route-confirmed",
+          "seq": 9,
+          "time": 0,
+          "data": {
+            "role": "worker"
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session:1}}",
+        "event": {
+          "type": "crew/run-budget-exceeded",
+          "seq": 10,
           "time": 0,
           "data": {
             "turn": 1,
@@ -507,7 +609,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "step/start",
-          "seq": 9,
+          "seq": 11,
           "time": 0,
           "data": {
             "turn": 1,
@@ -522,7 +624,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "system/message",
-          "seq": 10,
+          "seq": 12,
           "time": 0,
           "data": {
             "turn": 1,
@@ -551,7 +653,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "user/message",
-          "seq": 11,
+          "seq": 13,
           "time": 0,
           "data": {
             "content": [
@@ -576,13 +678,13 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "user/message",
-          "seq": 12,
+          "seq": 14,
           "time": 0,
           "data": {
             "content": [
               {
                 "type": "text",
-                "text": "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nCurrent working directory: \"{{cwd}}\".\n\nCurrent DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.\n\nApproval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
+                "text": "<system-reminder>\nThe following information describes your current session:\n\nCurrent working directory: \"{{cwd}}\".\n\nCurrent DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.\n\nApproval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`).\n</system-reminder>"
               }
             ],
             "source": {
@@ -616,7 +718,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "request/header",
-          "seq": 13,
+          "seq": 15,
           "time": 0,
           "data": {
             "header": {
@@ -652,7 +754,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "request/context",
-          "seq": 14,
+          "seq": 16,
           "time": 0,
           "data": {
             "provider": "deepseek-official",
@@ -667,13 +769,65 @@
       "payload": {
         "sessionId": "{{session:1}}",
         "event": {
+          "type": "user/message",
+          "seq": 17,
+          "time": 0,
+          "data": {
+            "content": [
+              {
+                "type": "text",
+                "text": "Background subagent snapshot-worker failed before it finished."
+              }
+            ],
+            "source": {
+              "kind": "subagent-settled",
+              "form": "notice",
+              "summary": "Background subagent snapshot-worker failed before it finished.",
+              "stopReason": "error",
+              "senderSessionId": "snapshot-settled-child",
+              "agentPreset": "crew-worker",
+              "modelRoute": {
+                "provider": "workbuddy",
+                "model": "deepseek-v4.1-flash",
+                "reasoningEffort": "max"
+              },
+              "failure": {
+                "message": "upstream quota exhausted",
+                "code": "QUOTA"
+              },
+              "structured": {
+                "outcome": "failed",
+                "reportPath": "reports/snapshot-worker.md"
+              },
+              "toolNames": [
+                "read",
+                "grep"
+              ],
+              "attemptedToolNames": [
+                "read",
+                "grep",
+                "bash"
+              ]
+            },
+            "role": "user",
+            "id": "{{messageId}}"
+          },
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session:1}}",
+        "event": {
           "type": "session/title",
-          "seq": 15,
+          "seq": 18,
           "time": 0,
           "data": {
             "title": "Reply with exactly CREW_EVENTS_OK and",
             "messageSeqs": [
-              11
+              13
             ],
             "source": {
               "kind": "fallback"
@@ -688,7 +842,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "assistant/message",
-          "seq": 16,
+          "seq": 19,
           "time": 0,
           "data": {
             "turn": 1,
@@ -802,7 +956,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "step/end",
-          "seq": 17,
+          "seq": 20,
           "time": 0,
           "data": {
             "turn": 1,
@@ -817,7 +971,7 @@
         "sessionId": "{{session:1}}",
         "event": {
           "type": "turn/end",
-          "seq": 18,
+          "seq": 21,
           "time": 0,
           "data": {
             "turn": 1,

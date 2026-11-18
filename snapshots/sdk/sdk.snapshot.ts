@@ -1562,16 +1562,45 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
         if (result === undefined || parent === undefined) throw new Error('Crew event projection has no SDK result or persisted Session')
         const events = result.events.filter(event => event.type.startsWith('crew/'))
         expect(events.map(event => event.type)).toEqual([
-          'crew/routes-selected', 'crew/route-replaced', 'crew/run-budget-exceeded',
+          'crew/routes-selected', 'crew/route-replaced', 'crew/route-failed', 'crew/route-confirmed',
+          'crew/run-budget-exceeded',
         ])
         const subscribed = result.notifications.flatMap(notification => {
           const event = notificationEvent(notification)
           return typeof event?.type === 'string' && event.type.startsWith('crew/') ? [event] : []
         })
         expect(subscribed, 'RunResult notifications project every Crew event').toEqual(events)
-        const persisted = records(parent.content)
+        const persistedRecords = records(parent.content)
+        const persisted = persistedRecords
           .filter(record => typeof record.type === 'string' && record.type.startsWith('crew/'))
         expect(persisted, 'persisted Session retains the SDK Crew events').toEqual(events)
+
+        const settlements = result.events.filter(event => event.type === 'user/message'
+          && event.data.source.kind === 'subagent-settled')
+        expect(settlements).toHaveLength(1)
+        expect(settlements[0]?.data.source).toEqual({
+          kind: 'subagent-settled',
+          form: 'notice',
+          summary: 'Background subagent snapshot-worker failed before it finished.',
+          stopReason: 'error',
+          senderSessionId: 'snapshot-settled-child',
+          agentPreset: 'crew-worker',
+          modelRoute: { provider: 'workbuddy', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+          failure: { message: 'upstream quota exhausted', code: 'QUOTA' },
+          structured: { outcome: 'failed', reportPath: 'reports/snapshot-worker.md' },
+          toolNames: ['read', 'grep'],
+          attemptedToolNames: ['read', 'grep', 'bash'],
+        })
+        const subscribedSettlements = result.notifications.flatMap(notification => {
+          const event = notificationEvent(notification)
+          const source = event?.data as JsonObject | undefined
+          return event?.type === 'user/message'
+            && (source?.source as JsonObject | undefined)?.kind === 'subagent-settled' ? [event] : []
+        })
+        expect(subscribedSettlements, 'RunResult notifications retain settlement attribution').toEqual(settlements)
+        const persistedSettlements = persistedRecords.filter(record => record.type === 'user/message'
+          && ((record.data as JsonObject | undefined)?.source as JsonObject | undefined)?.kind === 'subagent-settled')
+        expect(persistedSettlements, 'persisted Session retains settlement attribution').toEqual(settlements)
       }
       expect(logs.some(log => log.content.includes('llm-replay: script exhausted')), `${scenario.name}: replay script covers every model request`).toBe(false)
       if (scenario.name === 'subagent-dsh-sdk-diagnostic' || scenario.name === 'subagent-dsh-sdk-dynamic-route') {

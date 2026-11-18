@@ -556,6 +556,106 @@ describe('GoalService mutations', () => {
     })
   })
 
+  it('consults the goal/pre-complete chain immediately before the durable append', async () => {
+    const { ctx, agent, session } = await harness()
+    const goal = ctx.goals.create(agent, { objective: 'decided at the commit point' })
+    const observed: string[] = []
+    ctx.on('goal/pre-complete', (payload, next) => {
+      observed.push(`${payload.goal.id}@${payload.goal.revision}:${payload.goal.phase}`)
+      // The append has not happened yet, so the durable goal is still pre-completion.
+      observed.push(`durable:${String(ctx.goals.get(agent)?.phase)}`)
+      return next()
+    })
+
+    expect(ctx.goals.complete(agent, goal)).toMatchObject({ phase: 'complete', activation: 'disarmed' })
+    expect(observed).toEqual([`${goal.id}@1:active`, 'durable:active'])
+    expect(session.snapshotEvents().filter(event => event.type === 'goal/change')).toHaveLength(2)
+  })
+
+  it('refuses completion from a listener that does not delegate, writing nothing', async () => {
+    const { ctx, agent, session } = await harness()
+    const goal = ctx.goals.create(agent, { objective: 'policy refuses' })
+    ctx.on('goal/pre-complete', () => ({
+      kind: 'deny',
+      reason: 'the delivery policy has not been satisfied',
+      error: { name: 'TestPolicyError', code: 'TEST_POLICY_REFUSED' },
+    }))
+
+    expect(() => ctx.goals.complete(agent, goal)).toThrow(expect.objectContaining({
+      name: 'TestPolicyError',
+      code: 'TEST_POLICY_REFUSED',
+      message: 'the delivery policy has not been satisfied',
+    }))
+    // The refusal happened before the append: the goal keeps its revision.
+    expect(ctx.goals.get(agent)).toMatchObject({ phase: 'active', revision: 1 })
+    expect(session.snapshotEvents().filter(event => event.type === 'goal/change')).toHaveLength(1)
+  })
+
+  it('short-circuits the chain on refusal so later listeners never run', async () => {
+    const { ctx, agent } = await harness()
+    const goal = ctx.goals.create(agent, { objective: 'chain order' })
+    const seen: string[] = []
+    ctx.on('goal/pre-complete', () => {
+      seen.push('refusing')
+      return { kind: 'deny', reason: 'refused by the first listener', error: { name: 'First', code: 'FIRST_REFUSED' } }
+    })
+    ctx.on('goal/pre-complete', (_payload, next) => {
+      seen.push('delegating')
+      return next()
+    })
+
+    expect(() => ctx.goals.complete(agent, goal)).toThrow(expect.objectContaining({ code: 'FIRST_REFUSED' }))
+    expect(seen).toEqual(['refusing'])
+  })
+
+  it('reaches the same refusal through the Remote entry point', async () => {
+    const { ctx, agent } = await harness()
+    const goal = ctx.goals.create(agent, { objective: 'remote completion' })
+    ctx.on('goal/pre-complete', () => ({
+      kind: 'deny',
+      reason: 'remote callers obey the same policy',
+      error: { name: 'TestPolicyError', code: 'TEST_POLICY_REFUSED' },
+    }))
+
+    expect(() => ctx.goals.complete(agent, { id: goal.id, revision: goal.revision })).toThrow(
+      expect.objectContaining({ code: 'TEST_POLICY_REFUSED' }),
+    )
+    expect(ctx.goals.get(agent)?.phase).toBe('active')
+  })
+
+  it('rejects an invalid phase before the free choice consults any policy', async () => {
+    const { ctx, agent } = await harness()
+    const goal = ctx.goals.create(agent, { objective: 'already complete' })
+    const completed = ctx.goals.complete(agent, goal)
+    let consulted = false
+    ctx.on('goal/pre-complete', (_payload, next) => {
+      consulted = true
+      return next()
+    })
+
+    expect(() => ctx.goals.complete(agent, completed)).toThrow(expect.objectContaining({
+      code: 'GOAL_INVALID_TRANSITION',
+    }))
+    expect(consulted).toBe(false)
+  })
+
+  it('rejects a stale ref before the policy runs', async () => {
+    const { ctx, agent } = await harness()
+    const goal = ctx.goals.create(agent, { objective: 'stale' })
+    const edited = ctx.goals.edit(agent, goal, { objective: 'renamed' })
+    let consulted = false
+    ctx.on('goal/pre-complete', (_payload, next) => {
+      consulted = true
+      return next()
+    })
+
+    expect(() => ctx.goals.complete(agent, goal)).toThrow(expect.objectContaining({
+      code: 'GOAL_STALE_REVISION',
+    }))
+    expect(consulted).toBe(false)
+    expect(ctx.goals.complete(agent, edited).phase).toBe('complete')
+  })
+
 })
 
 describe('goal replay validation', () => {

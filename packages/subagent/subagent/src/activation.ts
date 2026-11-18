@@ -3,10 +3,12 @@
  */
 
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import { HarnessError, errorChain } from '@deepseek-ai/dsh-llm'
+import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { finalAssistantOutput } from './assistant-output.ts'
-import { epochAbortCause, epochFailure, epochStopReason, lastTurnBudget } from './lifecycle.ts'
+import { epochAbortCause, epochFailureDetail, epochStopReason, epochToolActivity, formatFailureDetail, lastTurnBudget } from './lifecycle.ts'
 import { SubagentError } from './error.ts'
 import type { StructuredAttachment } from './structured.ts'
 import type { SubagentResult, SubagentRun, SubagentRunId } from './types.ts'
@@ -78,7 +80,7 @@ export type ActivationResource =
     readonly outputStart: SessionLogOffset
     readonly structured: StructuredAttachment | undefined
     /** Latest live failure not superseded by a later committed turn ending. */
-    failureAt: SessionLogOffset | undefined
+    failureAt: { readonly seq: SessionLogOffset; readonly failure: LlmFailure } | undefined
     /** Renewed when local settlement must recheck input. */
     poke: PromiseWithResolvers<void>
     /**
@@ -132,14 +134,20 @@ export function requireLocalActivation(activation: Activation): LocalActivation 
  */
 export function observeLocalFailure(activation: LocalActivation, wake: () => void): void {
   const child = activation.handle.agent
-  child.ctx.on('agent/error', ({ agent }) => {
+  child.ctx.on('agent/error', ({ agent, error }) => {
     if (agent !== child) return
-    activation.failureAt = child.session.seq
+    activation.failureAt = {
+      seq: child.session.seq,
+      failure: {
+        message: errorChain(error),
+        code: error instanceof HarnessError ? error.code : 'UNKNOWN',
+      },
+    }
     wake()
   })
   child.ctx.on('session/event', (session, event) => {
     if (session === child.session && event.type === 'turn/end'
-      && activation.failureAt !== undefined && event.seq >= activation.failureAt) {
+      && activation.failureAt !== undefined && event.seq >= activation.failureAt.seq) {
       activation.failureAt = undefined
     }
   })
@@ -159,13 +167,14 @@ export function captureLocalResult(activation: LocalActivation): SubagentResult 
   // stopped with nothing visible spent its output ceiling or ran out of context;
   // teardown failure already reads as `error` and reports no budget.
   const budget = activation.failureAt === undefined ? lastTurnBudget(events) : undefined
-  // A failed epoch's notice names the failure itself: an upstream queue
-  // rejection, an exhausted quota, and a broken transport read identically as
-  // "failed before it finished", yet each calls for a different recovery.
-  const diagnostic = activation.failureAt === undefined
-    ? epochFailure(events)
-    : undefined
+  // A live failure whose turn ending could not commit still supplies its own
+  // structured account; a committed turn ending supersedes it through the observer.
+  const failure = activation.failureAt?.failure ?? epochFailureDetail(events)
+  const diagnostic = failure === undefined ? undefined : formatFailureDetail(failure)
   const abortCause = activation.failureAt === undefined ? epochAbortCause(events) : undefined
+  const activity = epochToolActivity(events)
+  const toolNames = activity.toolNames.length === 0 ? undefined : activity.toolNames
+  const attemptedToolNames = activity.attemptedToolNames.length === 0 ? undefined : activity.attemptedToolNames
   const structured = activation.structured
   if (structured !== undefined) {
     const captured = structured.captured()
@@ -173,18 +182,36 @@ export function captureLocalResult(activation: LocalActivation): SubagentResult 
      * always read an accounting turn ending and carries that turn's budget; the
      * budget-less arms below are teardown and cleanup reports. */
     if (captured !== undefined) {
-      return { output, stopReason, structured: captured.value, ...budget === undefined ? {} : { budget } }
+      return {
+        output,
+        stopReason,
+        structured: captured.value,
+        ...toolNames === undefined ? {} : { toolNames },
+        ...attemptedToolNames === undefined ? {} : { attemptedToolNames },
+        ...budget === undefined ? {} : { budget },
+      }
     }
     /* v8 ignore next -- reaching this arm means the request closed a turn without
      * a capture, which is exactly the accounting turn that supplies the budget;
      * a request torn down mid-turn reports `aborted` and never arrives here. */
-    if (stopReason === 'completed') return { output, stopReason: 'error', ...budget === undefined ? {} : { budget } }
+    if (stopReason === 'completed') {
+      return {
+        output,
+        stopReason: 'error',
+        ...toolNames === undefined ? {} : { toolNames },
+        ...attemptedToolNames === undefined ? {} : { attemptedToolNames },
+        ...budget === undefined ? {} : { budget },
+      }
+    }
   }
   return {
     output,
     stopReason,
+    ...toolNames === undefined ? {} : { toolNames },
+    ...attemptedToolNames === undefined ? {} : { attemptedToolNames },
     ...budget === undefined ? {} : { budget },
     ...diagnostic === undefined ? {} : { diagnostic },
+    ...failure === undefined ? {} : { failure },
     ...abortCause === undefined ? {} : { abortCause },
   }
 }

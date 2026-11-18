@@ -6,7 +6,8 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, LlmFailure } from '@deepseek-ai/dsh-llm'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ActivationTerminal } from './lifecycle.ts'
 import type { SubagentResult, TurnBudgetReport } from './types.ts'
@@ -18,6 +19,19 @@ export interface AgentMessageSource {
   readonly form: 'relay'
   /** Session id of the Agent whose tool call produced the message. */
   readonly senderSessionId: SessionId
+}
+
+/** Model route used by the child's latest committed request, when one exists. */
+export interface SubagentSettlementModelRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string | undefined
+}
+
+/** Child composition facts that let recovery policies attribute a settlement. */
+export interface SubagentSettlementAttribution {
+  readonly agentPreset?: string | undefined
+  readonly modelRoute?: SubagentSettlementModelRoute | undefined
 }
 
 /**
@@ -37,6 +51,18 @@ export interface SubagentSettledMessageSource {
   readonly stopReason?: SubagentResult['stopReason']
   /** Session id of the child that settled. */
   readonly senderSessionId: SessionId
+  /** Preset recorded on the child's Session; absent on historical or external notices. */
+  readonly agentPreset?: string | undefined
+  /** Model route of the child's latest committed request; absent when no request committed. */
+  readonly modelRoute?: SubagentSettlementModelRoute | undefined
+  /** Structured model-request failure; absent on historical notices and non-model failures. */
+  readonly failure?: LlmFailure | undefined
+  /** Structured child result; absent on historical notices and unstructured runs. */
+  readonly structured?: JsonValue | undefined
+  /** Tool names with a non-error result in the epoch, unique in first-result order. */
+  readonly toolNames?: string[] | undefined
+  /** Tool names whose bodies may have run, excluding explicit pre-dispatch failures. */
+  readonly attemptedToolNames?: readonly string[] | undefined
 }
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -171,6 +197,7 @@ function budgetDiagnosis(budget: TurnBudgetReport): string | undefined {
  * @param continuable - whether the child can accept another task.
  * @param omitClosingText - replace the closing text when the child's last action
  *   was a message to its direct parent.
+ * @param attribution - child preset and latest committed model route for recovery policy reads.
  * @returns the durable user-message representation delivered to the parent.
  */
 export function createSettlementMessage(
@@ -179,6 +206,7 @@ export function createSettlementMessage(
   terminal: SubagentResult,
   continuable = true,
   omitClosingText = false,
+  attribution: SubagentSettlementAttribution = {},
 ): ReturnType<typeof createUserMessage> {
   const summary = settlementSummary(childName, terminal, continuable)
   // Parent providers receive this notice as a user message and may reject
@@ -208,6 +236,12 @@ export function createSettlementMessage(
       summary: boundContextSummary(summary),
       stopReason: terminal.stopReason,
       senderSessionId: childId,
+      ...attribution.agentPreset === undefined ? {} : { agentPreset: attribution.agentPreset },
+      ...attribution.modelRoute === undefined ? {} : { modelRoute: attribution.modelRoute },
+      ...terminal.failure === undefined ? {} : { failure: terminal.failure },
+      ...terminal.structured === undefined ? {} : { structured: terminal.structured as JsonValue },
+      ...terminal.toolNames === undefined ? {} : { toolNames: terminal.toolNames },
+      ...terminal.attemptedToolNames === undefined ? {} : { attemptedToolNames: terminal.attemptedToolNames },
     },
   })
 }

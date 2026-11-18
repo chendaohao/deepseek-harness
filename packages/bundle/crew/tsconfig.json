@@ -45,10 +45,19 @@
       "path": "../../test-support/agent-loop-testkit"
     },
     {
+      "path": "../../preset/agent-preset-registry"
+    },
+    {
+      "path": "../../goal/goal"
+    },
+    {
       "path": "../../core/session"
     },
     {
       "path": "../../session/session-projection"
+    },
+    {
+      "path": "../../session-query/session-query"
     },
     {
       "path": "../../subagent/tool-subagent"

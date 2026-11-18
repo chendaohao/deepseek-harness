@@ -26,6 +26,23 @@ describe('settlement attribution', () => {
     },
   )
 
+  it('retains structured failure and composition attribution without changing model content', () => {
+    const failure = { message: 'upstream quota exhausted', code: 'QUOTA', status: 502 }
+    const modelRoute = { provider: 'workbuddy', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }
+    const message = createSettlementMessage(childId, childName, {
+      stopReason: 'error', output: [], failure, diagnostic: 'upstream quota exhausted (QUOTA, HTTP 502)',
+    }, true, false, { agentPreset: 'crew-worker', modelRoute })
+
+    expect(message.source).toMatchObject({
+      kind: 'subagent-settled', senderSessionId: childId, agentPreset: 'crew-worker', modelRoute, failure,
+    })
+    expect(message.content).toEqual([
+      { type: 'text', text: `Background subagent ${childName} failed before it finished.` },
+      { type: 'text', text: 'It left no closing message.' },
+      { type: 'text', text: 'upstream quota exhausted (QUOTA, HTTP 502)' },
+    ])
+  })
+
   it('preserves historical notices without inferring missing attribution from English', () => {
     const source = { kind: 'subagent-settled' as const, form: 'notice' as const,
       summary: 'Historical runtime summary', senderSessionId: childId }
@@ -33,6 +50,9 @@ describe('settlement attribution', () => {
     const message = createUserMessage({ source, content })
     expect(message.source).toEqual(source)
     expect(message.source).not.toHaveProperty('stopReason')
+    expect(message.source).not.toHaveProperty('structured')
+    expect(message.source).not.toHaveProperty('toolNames')
+    expect(message.source).not.toHaveProperty('attemptedToolNames')
     expect(message.content).toEqual(content)
   })
 })
@@ -184,10 +204,15 @@ describe('continuable settlement content', () => {
 })
 
 it('includes closing text alongside structured results and diagnostics', () => {
-  expect(createSettlementMessage(childId, childName, {
+  const message = createSettlementMessage(childId, childName, {
     stopReason: 'completed', output: [{ type: 'text', text: 'final answer' }],
-    structured: { answer: 42 }, diagnostic: 'safe diagnostic',
-  }).content).toEqual([
+    structured: { answer: 42 }, toolNames: ['read', 'structured_output'], attemptedToolNames: ['read', 'write'],
+    diagnostic: 'safe diagnostic',
+  })
+  expect(message.source).toMatchObject({
+    structured: { answer: 42 }, toolNames: ['read', 'structured_output'], attemptedToolNames: ['read', 'write'],
+  })
+  expect(message.content).toEqual([
     summary,
     { type: 'text', text: 'Its closing message:' },
     { type: 'text', text: 'final answer' },
@@ -197,10 +222,12 @@ it('includes closing text alongside structured results and diagnostics', () => {
 })
 
 it('omits the closing text after the child messaged its parent, keeping structured results and diagnostics', () => {
-  expect(createSettlementMessage(childId, childName, {
+  const message = createSettlementMessage(childId, childName, {
     stopReason: 'completed', output: [{ type: 'text', text: 'final answer, restated' }],
     structured: { answer: 42 }, diagnostic: 'safe diagnostic',
-  }, true, true).content).toEqual([
+  }, true, true)
+  expect(message.source).toMatchObject({ structured: { answer: 42 } })
+  expect(message.content).toEqual([
     summary,
     { type: 'text', text: 'It sent you a message just before finishing, so its closing message is omitted.' },
     { type: 'text', text: 'Structured result: {"answer":42}' },

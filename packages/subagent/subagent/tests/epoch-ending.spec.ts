@@ -8,7 +8,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
-import { epochAbortCause, epochFailure, formatFailureDetail, lastTurnBudget } from '../src/lifecycle.ts'
+import { epochAbortCause, epochFailure, epochFailureDetail, formatFailureDetail, lastTurnBudget } from '../src/lifecycle.ts'
 
 let seq = 0
 function nextSeq(): SessionSeq {
@@ -44,8 +44,10 @@ describe('formatFailureDetail', () => {
 
 describe('epochFailure', () => {
   it('names the failure the accounting turn recorded', () => {
-    expect(epochFailure(failedEpoch({ message: 'upstream queued', code: 'RATE_LIMIT', status: 429 })))
-      .toBe('upstream queued (RATE_LIMIT, HTTP 429)')
+    const failure = { message: 'upstream queued', code: 'RATE_LIMIT', status: 429 }
+    const events = failedEpoch(failure)
+    expect(epochFailure(events)).toBe('upstream queued (RATE_LIMIT, HTTP 429)')
+    expect(epochFailureDetail(events)).toEqual(failure)
   })
 
   it('reports nothing for a turn that did not fail', () => {

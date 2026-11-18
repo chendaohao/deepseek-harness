@@ -79,6 +79,41 @@ describe('dsh-tool-subagent', () => {
     expect(text(result)).toMatch(/^started subagent /)
   })
 
+  it('passes the configured output schema into startActivation', async () => {
+    const outputSchema = {
+      type: 'object',
+      properties: { verdict: { type: 'string' } },
+      required: ['verdict'] as string[],
+      additionalProperties: false,
+    } as const
+    let observed: toolConfig['outputSchema']
+    const ctx = await setup({ provider: 'mock', outputSchema }, {
+      onStart: (request) => { observed = request.outputSchema },
+    })
+
+    const result = await callSubagent(ctx, { description: 'review', prompt: 'return a verdict' })
+    expect(result.isError).toBe(false)
+    expect(observed).toEqual(outputSchema)
+  })
+
+  it('rejects an invalid output schema through both Loader and direct apply', async () => {
+    const outputSchema = { type: 'string' } as toolConfig['outputSchema']
+    await expect(setup({ provider: 'mock', outputSchema })).rejects.toThrow('schema.type must be "object"')
+    await expect(setup({ provider: 'mock', withModelSelection: true, outputSchema }))
+      .rejects.toThrow('schema.type must be "object"')
+  })
+
+  it('rejects configured output schema when the provider lacks the capability', async () => {
+    const outputSchema = { type: 'object' } as const
+    const ctx = await setup({ provider: 'mock', outputSchema }, { capabilities: { outputSchema: false } })
+
+    const result = await callSubagent(ctx, { description: 'review', prompt: 'return a verdict' })
+    expect(result).toMatchObject({
+      isError: true,
+      error: { message: 'subagent provider "mock" does not support the "outputSchema" capability' },
+    })
+  })
+
   it('resolves an explicit child directory without changing the parent directory', async () => {
     let childCwd: string | undefined
     const ctx = await setup({ provider: 'mock' }, {
@@ -898,6 +933,30 @@ describe('depth budget configuration', () => {
     await callSubagent(ctx, { description: 'd', prompt: 'p' })
     expect(requests[0]?.label).toBe('d')
     expect(requests[0]?.maxDepth).toBe(1)
+  })
+
+  it('publishes the exact execution token and child only after activation returns', async () => {
+    const { ctx, requests } = await captureSetup()
+    let executionToken: symbol | undefined
+    let parent: Agent | undefined
+    const materialized: { token: symbol; childId: SessionId }[] = []
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      executionToken = exec.token
+      parent = exec.agent
+      return next()
+    })
+    ctx.on('subagent/materialized', (token, childId) => {
+      expect(requests).toHaveLength(1)
+      expect(parent?.session.snapshotEvents().some(event =>
+        event.type === 'subagent/catalog' && event.data.childId === childId)).toBe(true)
+      materialized.push({ token, childId })
+    })
+
+    await expect(callSubagent(ctx, { description: 'd', prompt: 'p' })).resolves.toMatchObject({ isError: false })
+    expect(executionToken).toBeDefined()
+    expect(materialized).toHaveLength(1)
+    expect(materialized[0]?.token).toBe(executionToken)
+    expect(materialized[0]?.childId).toBe(brandString<SessionId>('capture-child-1'))
   })
 
   it('rejects a numeric maxDepth on a provider without the depthLimit capability at mount', async () => {

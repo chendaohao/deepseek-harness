@@ -232,9 +232,16 @@ create(agent: Agent, request: CreateGoalRequest): GoalView
 
 /**
  * Mark a current non-complete goal complete and disarm it.
+ *
+ * The `goal/pre-complete` chain decides immediately before the durable
+ * append, so a policy refuses the same state the append would write and no
+ * event can commit between the two. A refusal throws
+ * {@link GoalCompletionRejected} carrying the policy's own error identity.
  * @param agent - owning live agent.
  * @param ref - expected current revision.
  * @returns the completed view.
+ * @throws {@link GoalError} when no goal matches, the ref is stale, or the phase is not stoppable.
+ * @throws {@link GoalCompletionRejected} when a `goal/pre-complete` listener refuses.
  */
 @Remote('complete') complete(agent: Agent, ref: GoalRef): GoalView
 
@@ -305,6 +312,36 @@ Goal mutation accepted by one live agent. The matching `goal/change` session eve
  * @mode emit
  */
 'goal/changed'(this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: { agent: Agent; change: GoalChanged }): void
+```
+
+Types: [Agent](core.zh.md) · [Scoped](scope.zh.md)
+
+Source: [`packages/goal/goal/src/domain.ts`](../../packages/goal/goal/src/domain.ts)
+
+<a id="goalpre-complete--waterfall"></a>
+
+#### `goal/pre-complete` — waterfall
+
+Completion policy for one live goal, dispatched inside GoalService.complete after the compare-and-set check and immediately before the durable `goal/change` append. The chain is synchronous, so no event can commit between a listener's read and the append it guards: a listener judges exactly the state the append acts on. `next()` delegates to the append and returns `allow`; a listener that refuses returns `deny` without calling `next()`, which vetoes the append and every listener beneath it. Both the `update_goal` tool and a Remote client reach this point, because it lives in the service operation rather than in a tool gate. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+
+```ts cordis-catalog
+/**
+ * Completion policy for one live goal, dispatched inside
+ * {@link GoalService.complete} after the compare-and-set check and
+ * immediately before the durable `goal/change` append. The chain is
+ * synchronous, so no event can commit between a listener's read and the
+ * append it guards: a listener judges exactly the state the append acts on.
+ * `next()` delegates to the append and returns `allow`; a listener that
+ * refuses returns `deny` without calling `next()`, which vetoes the append
+ * and every listener beneath it. Both the `update_goal` tool and a Remote
+ * client reach this point, because it lives in the service operation
+ * rather than in a tool gate. Scope-filtered dispatch
+ * (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+ * @param payload.agent - agent whose session owns the goal.
+ * @param payload.goal - exact pre-completion snapshot under the compare-and-set ref.
+ * @mode waterfall
+ */
+'goal/pre-complete'( this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: GoalCompleteRequest, next: () => GoalCompleteDecision, ): GoalCompleteDecision
 ```
 
 Types: [Agent](core.zh.md) · [Scoped](scope.zh.md)

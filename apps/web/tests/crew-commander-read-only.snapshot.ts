@@ -10,6 +10,8 @@ import type { AgentHandle } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { establishCatalogChild } from '../../../packages/subagent/subagent/src/catalog.ts'
+import { recordCrewRoutes } from '../../../packages/bundle/crew/src/routes.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   assertFixtureInventory, fixtureUserPrompts, launchWebScaffold, webSnapshotMode, type WebScaffold,
@@ -143,6 +145,85 @@ describe('Crew commander read-only composition', () => {
       })
     } finally {
       await waitHandle.dispose()
+    }
+  }, 20_000)
+
+  it('refuses same-route worker recovery through the composed Crew preset', async () => {
+    const recoveryHandle = await scaffold.ctx.agents.create({
+      sessionId: SessionId('crew-commander-quota-recovery'),
+      meta: { cwd: scaffold.workspaceCwd, agentPreset: 'crew' },
+      agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      setup: agentCtx => scaffold.ctx.agentPresets.mount(agentCtx, 'crew').then(() => undefined),
+    })
+    try {
+      recoveryHandle.agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'Background subagent batch-a failed before it finished.' }],
+        source: {
+          kind: 'subagent-settled',
+          form: 'notice',
+          summary: 'Background subagent batch-a failed before it finished.',
+          stopReason: 'error',
+          senderSessionId: SessionId('crew-quota-child'),
+          agentPreset: 'crew-worker',
+          modelRoute: { provider: 'workbuddy', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+          failure: { message: 'upstream quota exhausted', code: 'QUOTA' },
+        },
+      }), { surfaceOp: 'append' })
+
+      const result = await executeModelToolFixture(scaffold.ctx, {
+        callId: ToolCallId('crew-quota-retry'), name: 'worker',
+        arguments: { description: 'Retry failed work', prompt: 'retry on the same route' },
+        agent: recoveryHandle.agent, signal: new AbortController().signal,
+      })
+      expect(result).toMatchObject({
+        isError: true,
+        error: { info: { name: 'CrewRecoveryError', code: 'CREW_ROUTE_RECOVERY_REQUIRED' } },
+      })
+    } finally {
+      await recoveryHandle.dispose()
+    }
+  }, 20_000)
+
+  it('refuses a fifth active role through the composed Crew preset', async () => {
+    const concurrencyHandle = await scaffold.ctx.agents.create({
+      sessionId: SessionId('crew-commander-concurrency'),
+      meta: { cwd: scaffold.workspaceCwd, agentPreset: 'crew' },
+      agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      setup: agentCtx => scaffold.ctx.agentPresets.mount(agentCtx, 'crew').then(() => undefined),
+    })
+    const route = { provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: 'high' }
+    recordCrewRoutes(concurrencyHandle.agent.session, {
+      presetId: 'test', presetName: 'Test', routes: { worker: route, planner: route, reviewer: route },
+    })
+    try {
+      for (let index = 1; index <= 4; index++) {
+        const child = scaffold.ctx.sessions.create(SessionId(`crew-concurrency-${index}`), {
+          meta: { agentPreset: 'crew-worker' },
+        })
+        establishCatalogChild(concurrencyHandle.agent.session, child.header, {
+          mode: 'continuable', label: `Active role ${index}`,
+        }, `worker-${index}`)
+      }
+
+      const observed = await scaffold.ctx.subagents.listDescendants(
+        concurrencyHandle.agent.session.id, new AbortController().signal,
+      )
+      expect(observed).toHaveLength(4)
+      expect(observed.map(entry => entry.kind === 'child' ? entry.activity : undefined)).toEqual([
+        'running', 'running', 'running', 'running',
+      ])
+
+      const result = await executeModelToolFixture(scaffold.ctx, {
+        callId: ToolCallId('crew-concurrency-limit'), name: 'worker',
+        arguments: { description: 'Fifth role', prompt: 'exceed the active limit' },
+        agent: concurrencyHandle.agent, signal: new AbortController().signal,
+      })
+      expect(result).toMatchObject({
+        isError: true,
+        error: { info: { name: 'CrewConcurrencyError', code: 'CREW_CONCURRENCY_LIMIT_REACHED' } },
+      })
+    } finally {
+      await concurrencyHandle.dispose()
     }
   }, 20_000)
 
