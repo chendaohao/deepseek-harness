@@ -21,6 +21,7 @@ import type {
 import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
+import type { WorkspaceSection } from '../src/client/sections.ts'
 import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
 import { renderMenuButton } from './menu-button.tsx'
 import { zh } from '../src/client/locales.ts'
@@ -142,6 +143,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     ...responsiveHooks(), ...themeHooks(),
     useResource,
     useWorkspaces: hook(workspaceState([])),
+    useWorkspaceSections: hook<readonly WorkspaceSection[]>([]),
     ...allowAllAccess,
     useStore: bindSnapshotSelector(store),
     actions: store.actions,
@@ -2331,6 +2333,32 @@ describe('WorkspaceBrowser', () => {
     })
     dragEnd(within(b.view.container).getByText('one').closest('[role="treeitem"]') as HTMLElement)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(before)
+  })
+
+  it('renders a registered section above the groups and removes its rows from the Workspace group', () => {
+    const sessions = sessionState([summary('one', 2), summary('two', 1)])
+    const section: WorkspaceSection = {
+      id: 'pinned', order: 0, icon: 'pin', label: () => 'Pinned',
+      sessions: () => [sid('one')],
+    }
+    mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two'])])),
+      useWorkspaceSections: hook<readonly WorkspaceSection[]>([section]),
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    expect(screen.getAllByRole('treeitem').map(row => row.textContent)).toEqual([
+      expect.stringContaining('Pinned'),
+      expect.stringContaining('one'),
+      expect.stringContaining('alpha'),
+      expect.stringContaining('two'),
+    ])
+    fireEvent.click(screen.getByText('Pinned'))
+    expect(screen.getAllByRole('treeitem').map(row => row.textContent)).toEqual([
+      expect.stringContaining('Pinned'),
+      expect.stringContaining('alpha'),
+      expect.stringContaining('two'),
+    ])
   })
 
   it('drags pinned rows within the flat pinned block and keeps cross-block targets inert', () => {

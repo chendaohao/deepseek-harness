@@ -28,6 +28,7 @@ import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
+import { sectionGroupKey } from '../sections.ts'
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow, type WorkspacePickFlowHandle } from '../WorkspacePicker.tsx'
@@ -247,7 +248,7 @@ type SessionTreeProps = Pick<
   WorkspaceBrowserProps,
   'useSessionStatus' | 'startSession' | 'open' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'
   | 'insertWorkspaceBefore' | 't' | 'usePanelInfo'
-  | 'useSessionAccess' | 'useWorkspaceAccess'
+  | 'useSessionAccess' | 'useWorkspaceAccess' | 'useWorkspaceSections'
 > & PropsRenderSlots<
   | 'sidebar.workspaces.session.row.action'
   | 'sidebar.session.row.trailing'
@@ -341,7 +342,7 @@ Omit<ComponentProps<typeof ProjectRowItem>, 'group' | 'onToggle' | 'onCreate'> &
 function SessionTree({
   list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
   rowState, onLeaveArchivedOnly,
-  workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
+  workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess, useWorkspaceSections,
   onSessionRenameRequest,
   renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu,
   insertWorkspaceBefore,
@@ -351,6 +352,7 @@ function SessionTree({
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
+  const sections = useWorkspaceSections(state => state)
   const current = panelActive
     ? undefined
     : currentRowSessionId(list)
@@ -394,15 +396,21 @@ function SessionTree({
   }, [currentGroup, parents])
   const expandedGroups = useMemo(() => {
     const ancestorKeys = new Set<string | undefined>(parents.values())
-    return [...workspaces.map(workspace => workspace.workspaceId), UNGROUPED_KEY]
+    const keys = [...workspaces.map(workspace => workspace.workspaceId), UNGROUPED_KEY]
       .filter(key => groupExpansion[key] ?? ancestorKeys.has(key))
-  }, [groupExpansion, parents, workspaces])
+    // Plugin sections open by default; only an explicit collapse hides them.
+    for (const section of sections) {
+      const key = sectionGroupKey(section.id)
+      if (groupExpansion[key] !== false) keys.push(key)
+    }
+    return keys
+  }, [groupExpansion, parents, sections, workspaces])
   const groups = useMemo(
     () => deriveGroups(list, workspaces, rowState, statuses, {
       expandedGroups,
       ungroupedOrder: ungroupedSessionIds,
-    }),
-    [list, workspaces, rowState, statuses, expandedGroups, ungroupedSessionIds],
+    }, sections),
+    [list, workspaces, rowState, statuses, expandedGroups, ungroupedSessionIds, sections],
   )
   useEffect(() => {
     for (let key = revealGroup; key !== undefined; key = parents.get(key)) {
@@ -486,8 +494,9 @@ function SessionTree({
     return children
   }, [groups, parents])
   const rootGroups = childrenByParent.get(undefined) ?? []
-  const workspaceDropAtListStart = rootGroups[0]?.workspaceId !== undefined
-    && workspaceDrag?.over?.id === rootGroups[0].workspaceId
+  const firstWorkspaceGroup = rootGroups.find(group => group.workspaceId !== undefined)
+  const workspaceDropAtListStart = firstWorkspaceGroup?.workspaceId !== undefined
+    && workspaceDrag?.over?.id === firstWorkspaceGroup.workspaceId
     && workspaceDrag.over.half === 'before'
 
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
@@ -634,8 +643,9 @@ function SessionTree({
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
               useContextMenuOpener={useContextMenuOpener}
-              onReveal={node.id === revealSessionId && group.key === revealGroup ? revealSession : undefined}
-              drag={dragProps}
+              onReveal={node.id === revealSessionId && (group.key === revealGroup || group.sectionId !== undefined)
+                ? revealSession : undefined}
+              drag={group.sectionId !== undefined ? undefined : dragProps}
               home={home}
               useSessionAccess={useSessionAccess}
               t={t}
@@ -946,6 +956,7 @@ export function WorkspaceBrowser({
   useHostInfo,
   useShortcuts,
   useWorkspaceShortcuts,
+  useWorkspaceSections,
   requestSearch,
   requestAddWorkspace,
   closeAddWorkspace,
@@ -1451,6 +1462,7 @@ export function WorkspaceBrowser({
               <SessionTree
                 useSessionAccess={useSessionAccess}
                 useWorkspaceAccess={useWorkspaceAccess}
+                useWorkspaceSections={useWorkspaceSections}
                 usePanelInfo={usePanelInfo}
                 list={list}
                 shortcuts={shortcuts}

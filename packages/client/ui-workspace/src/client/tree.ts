@@ -15,6 +15,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
+import { sectionGroupKey, type WorkspaceSection } from './sections.ts'
 
 /** Group key for Sessions outside every Workspace. */
 export const UNGROUPED_KEY = ''
@@ -100,6 +101,10 @@ export interface GroupNode {
   containsCurrent: boolean
   /** Visible session rows (empty while the group is folded). */
   sessions: readonly SessionNode[]
+  /** Backing section id; present only for a section registered by a client plugin. */
+  sectionId?: string
+  /** Section header glyph; `folder` when absent. */
+  icon?: 'pin' | 'folder'
 }
 
 /** One flat search row combining list metadata with an optional content match. */
@@ -454,6 +459,7 @@ export function deriveGroups(
   rowState: SessionRowState,
   statuses: SessionStatuses,
   view: TreeView,
+  sections: readonly WorkspaceSection[] = [],
 ): GroupNode[] {
   const archived = new Set(rowState.archivedSessionIds)
   const pinned = new Set(rowState.pinnedSessionIds)
@@ -462,20 +468,57 @@ export function deriveGroups(
   const currentGroup = current === undefined
     ? undefined
     : owningGroupKey(workspaces, current)
+  const claimed = new Set<SessionId>()
+  const sectionRows = new Map<string, SessionSummary[]>()
+  for (const section of sections) {
+    const rows: SessionSummary[] = []
+    for (const id of section.sessions({ list, workspaces, rowState })) {
+      if (claimed.has(id)) continue
+      const summary = list.byId[id]
+      if (summary === undefined || summary.blank) continue
+      if (!sessionVisible(summary, current, archived, rowState.archivedFilter)) continue
+      rows.push(summary)
+      claimed.add(id)
+    }
+    sectionRows.set(section.id, rows)
+  }
   const groups: GroupNode[] = []
+  for (const section of sections) {
+    const rows = sectionRows.get(section.id) ?? []
+    if (rows.length === 0) continue
+    const key = sectionGroupKey(section.id)
+    const expanded = expandedGroups.has(key)
+    groups.push({
+      key,
+      workspaceId: undefined,
+      cwd: undefined,
+      createdAt: undefined,
+      label: section.label(),
+      sessionCount: rows.length,
+      expanded,
+      containsCurrent: rows.some(session => session.id === current),
+      sessions: expanded
+        ? rows.map(session => sessionNode(session, list, statuses, pinned, archived))
+        : [],
+      sectionId: section.id,
+      icon: section.icon ?? 'folder',
+    })
+  }
+  const currentClaimed = current !== undefined && claimed.has(current)
   for (const g of groupByWorkspace(list, workspaces, archived, rowState.archivedFilter, view.ungroupedOrder)) {
     const expanded = expandedGroups.has(g.key)
+    const members = g.sessions.filter(session => !claimed.has(session.id))
     groups.push({
       key: g.key,
       workspaceId: g.workspaceId,
       cwd: g.cwd,
       createdAt: g.createdAt,
       label: g.label,
-      sessionCount: g.sessions.length,
+      sessionCount: members.length,
       expanded,
-      containsCurrent: g.key === currentGroup,
+      containsCurrent: g.key === currentGroup && !currentClaimed,
       sessions: expanded
-        ? sectionMembers(g.sessions, pinned, archived)
+        ? sectionMembers(members, pinned, archived)
           .map(session => sessionNode(session, list, statuses, pinned, archived))
         : [],
     })

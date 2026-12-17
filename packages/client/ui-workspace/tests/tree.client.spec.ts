@@ -14,6 +14,7 @@ import {
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
 } from '../src/client/tree.ts'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
+import { sectionGroupKey, type WorkspaceSection } from '../src/client/sections.ts'
 
 type SearchArgs = Parameters<typeof deriveSearchResults>
 /** Sidebar search as the component runs it: build the list's index, then search it. */
@@ -556,6 +557,49 @@ describe('deriveGroups', () => {
     expect(groups.map(group => group.key)).toEqual(['first'])
     expect(groups[0]!.sessions.map(node => node.id)).toEqual([kept.id])
     expect(groups[0]!.sessionCount).toBe(1)
+  })
+
+  it('renders a plugin section above the groups and removes its claimed rows', () => {
+    const sessions = list(summary('a', 2), summary('b', 1))
+    const section: WorkspaceSection = {
+      id: 'pinned', order: 0, icon: 'pin', label: () => 'Pinned',
+      sessions: ({ rowState }) => rowState.pinnedSessionIds,
+    }
+    const groups = deriveGroups(
+      sessions, [workspace('first', ['a', 'b'])],
+      rowState({ pinned: ['a'] }), noAttention,
+      view(['first', sectionGroupKey('pinned')]), [section],
+    )
+    expect(groups.map(group => [group.key, group.sectionId, group.label])).toEqual([
+      [sectionGroupKey('pinned'), 'pinned', 'Pinned'], ['first', undefined, 'first'],
+    ])
+    expect(groups[0]!.sessions.map(node => node.id)).toEqual([sid('a')])
+    expect(groups[1]!.sessions.map(node => node.id)).toEqual([sid('b')])
+    expect(groups[1]!.sessionCount).toBe(1)
+  })
+
+  it('hides a collapsed section and lets only the first section claim a row', () => {
+    const sessions = list(summary('a', 2), summary('b', 1))
+    const claim = (): readonly SessionId[] => [sid('a')]
+    const sections: WorkspaceSection[] = [
+      { id: 'one', order: 0, label: () => 'One', sessions: claim },
+      { id: 'two', order: 1, label: () => 'Two', sessions: claim },
+    ]
+    const groups = deriveGroups(
+      sessions, [workspace('first', ['a', 'b'])],
+      rowState(), noAttention, view(['first']), sections,
+    )
+    // A collapsed section keeps its header and count; its rows are not rendered.
+    expect(groups.map(group => group.key)).toEqual([sectionGroupKey('one'), 'first'])
+    expect(groups[0]!.sessions).toEqual([])
+    expect(groups[0]!.sessionCount).toBe(1)
+    const expanded = deriveGroups(
+      sessions, [workspace('first', ['a', 'b'])],
+      rowState(), noAttention, view(['first', sectionGroupKey('one'), sectionGroupKey('two')]), sections,
+    )
+    expect(expanded.map(group => group.key)).toEqual([sectionGroupKey('one'), 'first'])
+    expect(expanded[0]!.sessions.map(node => node.id)).toEqual([sid('a')])
+    expect(expanded[1]!.sessions.map(node => node.id)).toEqual([sid('b')])
   })
 
   it('leads expanded groups with pinned rows in the supplied order', () => {
