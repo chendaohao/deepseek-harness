@@ -212,3 +212,33 @@ it('ends observers when the service unloads after a persisted selection', async 
     expect(await waiting).toEqual({ done: true, value: undefined })
   } finally { await ctx.fiber.dispose() }
 })
+
+describe('disfluency removal', () => {
+  it('applies the configured filler policy to every provider result at the service boundary', async () => {
+    const ctx = new Context()
+    const base = ctx.plugin(SpeechToText, { defaultProvider: 'local', language: 'auto',
+      filler: { enabled: true, interjections: ['嗯'], phrases: ['就是说'] } })
+    await base
+    try {
+      const service = ctx.get('speechToText')!
+      const verbatim = provider('local', async () => ({ ...result, text: '嗯，就是说，我把这个部署到 Windows' }))
+      const remove = service.register(verbatim)
+      expect(await service.transcribe(service.resolve({ audio }), input))
+        .toEqual({ ...result, text: '我把这个部署到 Windows' })
+      await remove()
+    } finally { await base.dispose() }
+  })
+
+  it('keeps the verbatim transcript while removal is disabled', async () => {
+    const ctx = new Context()
+    const base = ctx.plugin(SpeechToText, { defaultProvider: 'local', language: 'auto', filler: { enabled: false } })
+    await base
+    try {
+      const service = ctx.get('speechToText')!
+      const text = '嗯，就是说，我把这个部署到 Windows'
+      const remove = service.register(provider('local', async () => ({ ...result, text })))
+      expect(await service.transcribe(service.resolve({ audio }), input)).toEqual({ ...result, text })
+      await remove()
+    } finally { await base.dispose() }
+  })
+})

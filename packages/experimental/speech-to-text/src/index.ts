@@ -9,8 +9,10 @@ import type {
   SpeechPreparationOptions, SpeechProvider, SpeechProviderId, SpeechProviderInfo, SpeechSelection, SpeechSnapshot, SpeechSelectionPatch,
   SpeechPreparationState, SpeechRequest, SpeechSpec, Transcript,
 } from './types.ts'
+import { stripFillers, type FillerConfig } from './filler.ts'
 
 export type * from './types.ts'
+export type { FillerConfig } from './filler.ts'
 export { SpeechTranscriptionError } from './failure.ts'
 
 /** Preference value that follows `autoOrder`; no provider may register it as an id. */
@@ -35,6 +37,8 @@ export interface Config {
   autoOrder: string[]
   /** Provider language hint selected when the caller omits one. */
   language: Volatile<string>
+  /** Disfluency removal applied to every finished transcript, whichever provider produced it. */
+  filler: FillerConfig
 }
 
 interface Registration {
@@ -50,6 +54,11 @@ export default class SpeechToText extends Service {
     defaultProvider: z.string().min(1).required().volatile(),
     autoOrder: z.array(z.string().min(1)).default([]),
     language: z.string().min(1).default('auto').volatile(),
+    filler: z.object({
+      enabled: z.boolean().default(true),
+      interjections: z.array(z.string()).default(['嗯', '呃', '啊', '哦', '唔', '嗯嗯', '啊啊']),
+      phrases: z.array(z.string()).default(['那个', '就是说', '就是说呢', '然后呢', '怎么说呢']),
+    }),
   })
 
   private readonly providers = new Map<SpeechProviderId, Registration>()
@@ -241,10 +250,11 @@ export default class SpeechToText extends Service {
   }
 
   /**
-   * Execute exactly the resolved provider; no fallback sends audio elsewhere.
+   * Execute exactly the resolved provider; no fallback sends audio elsewhere. The configured disfluency removal applies
+   * to the returned text, so every provider and the Cloud consumer observe the same policy.
    * @param spec - resolved input; a withdrawn or replaced registration is rejected.
    * @param signal - caller cancellation.
-   * @returns final transcript after provider settlement.
+   * @returns final transcript after provider settlement and filler removal.
    */
   async transcribe(spec: SpeechSpec, signal: AbortSignal): Promise<Transcript> {
     signal.throwIfAborted()
@@ -259,7 +269,7 @@ export default class SpeechToText extends Service {
     try {
       const result = await pending
       combined.throwIfAborted()
-      return result
+      return { ...result, text: stripFillers(result.text, this.config.filler) }
     } finally {
       registration.pending.delete(pending)
     }
