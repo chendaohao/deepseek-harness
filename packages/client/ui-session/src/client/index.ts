@@ -26,7 +26,16 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only service merge for ctx.slots.
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+// Type-only merges: the settings slot map and configForms Context, and ctx.locale.
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { renderSessionArea } from './session-provider.tsx'
+import {
+  DEFAULT_NOTIFY_MERGE_WINDOW_SECONDS, NOTIFY_SETTINGS_NAMESPACE, type NotifySettings,
+} from '../notify-settings.ts'
+import { browserNotifyEnvironment, installCompletionNotifier } from './notify.ts'
+import { NotifyRow, type NotifyRowInjected, type NotifyRowKind } from './NotifyRow.tsx'
+import { zh, en, ja, es, fr, de, ru, pt, type SessionNotifyKey } from './locales.ts'
 
 /** Selector hook over the Session Controller list and current selection. */
 export type UseSessions = SnapshotSelectorHook<SessionListState>
@@ -613,12 +622,42 @@ function claimStandardProp(kind: StandardMemberKind, name: string, finalProps: S
 /** Required Controller, renderer, and access services. */
 export const inject = ['sessions', 'slots', 'remoteAccess']
 
+/** Dictionary namespace owned by this plugin. */
+const NS = 'sessionNotify' as const
+
 /**
- * Install the Session root source and scoped adapter.
+ * General Settings rows for the notification switches, in display order next to
+ * the completion row: row id, slot order, settings field, and row kind.
+ */
+const NOTIFY_ROWS: ReadonlyArray<
+  readonly [string, number, keyof NotifySettings, NotifyRowKind]
+> = [
+  ['completion-notifications', 16, 'completionNotifications', 'completion'],
+  ['attention-notifications', 17, 'attentionNotifications', 'attention'],
+  ['failure-notifications', 18, 'failureNotifications', 'failure'],
+]
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface LocaleNamespaceMap {
+    /** Session notification copy: settings rows and system notifications. */
+    sessionNotify: SessionNotifyKey
+  }
+}
+
+/**
+ * Install the Session root source, scoped adapter, and completion notifier.
  * @param ctx - Client Cordis context.
  */
 export function apply(ctx: Context): void {
   const service = new UiSession(ctx, ctx.sessions)
+  // The completion notifier rides an optional child: minimal rosters without
+  // the locale and settings services still boot this plugin.
+  ctx.inject(['locale', 'configForms'], (child) => {
+    child.effect(() => child.locale.register(NS, {
+      zh, en, ja, es, fr, de, ru, pt,
+    }), 'ui-session: dictionaries')
+    installNotifier(child)
+  })
   ctx.slots.provideRoot({
     hooks: {
       sessions: ctx.sessions.list,
@@ -637,6 +676,69 @@ export function apply(ctx: Context): void {
       keyedHooks: { access: action => ctx.remoteAccess.source('session', binding.sessionId, action) },
     }),
   })
+}
+
+/**
+ * Register the notification settings rows and the hidden-document notifier behind them.
+ * @param ctx - Client Cordis context.
+ */
+function installNotifier(ctx: Context): void {
+  const t = ctx.locale.bind(NS)
+  const settings = ctx.configForms.get<NotifySettings>(NOTIFY_SETTINGS_NAMESPACE)
+  const value = (): NotifySettings | undefined => settings.getSnapshot().value
+  const environment = browserNotifyEnvironment()
+  const openSession = (sessionId: SessionId): void => {
+    const navigation = ctx.get('uiWorkspace') as { openSession(target: { sessionId: SessionId }): void } | undefined
+    navigation?.openSession({ sessionId })
+  }
+  for (const [id, order, field, kind] of NOTIFY_ROWS) {
+    ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+      name: 'settings.general.item', id, order, locale: NS,
+      inject: (): NotifyRowInjected => ({
+        hooks: {
+          notifyEnabled: {
+            getSnapshot: () => value()?.[field] === true,
+            subscribe: listener => settings.subscribe(listener),
+          },
+        },
+        kind,
+        setNotifyEnabled: async (next) => {
+          await settings.set(field, next)
+        },
+        permission: () => environment?.permission(),
+        requestPermission: () => environment?.requestPermission() ?? Promise.resolve(undefined),
+      }),
+    }, NotifyRow))
+  }
+  // `uiSession.sessionStatus` comes from the ui-session-status plugin; without
+  // it there is no status table to observe, so the notifier stays off rather
+  // than failing the read. The merge that types the member ships with that
+  // plugin, so the read goes through the service name and a structural cast.
+  const status = ctx.get('uiSession.sessionStatus', false) as
+    | Parameters<typeof installCompletionNotifier>[0]['status']
+    | undefined
+  if (status === undefined) return
+  const sessions = ctx.sessions
+  ctx.effect(() => installCompletionNotifier({
+    status,
+    displayTitle: id => sessions.list.getSnapshot().byId[id]?.displayTitle ?? id,
+    openSession,
+    title: t('notify.completed.title'),
+    body: t('notify.completed.body'),
+    copy: {
+      completed: { title: t('notify.completed.title'), body: t('notify.completed.body') },
+      attention: { title: t('notify.attention.title'), body: t('notify.attention.body') },
+      failed: { title: t('notify.failed.title'), body: t('notify.failed.body') },
+    },
+    // The visible main view retains exactly the Session it shows; notifying that Session would be noise.
+    isViewed: sessionId => (sessions.list.getSnapshot().byId[sessionId]?.retainedBy.mainView ?? 0) > 0,
+    mergeWindowMs: () => (value()?.notifyMergeWindowSeconds ?? DEFAULT_NOTIFY_MERGE_WINDOW_SECONDS) * 1000,
+    switches: () => ({
+      completion: value()?.completionNotifications === true,
+      attention: value()?.attentionNotifications !== false,
+      failure: value()?.failureNotifications !== false,
+    }),
+  }, environment, () => value()?.completionNotifications === true), 'ui-session: completion notifier')
 }
 
 function samePendingInteractions(
