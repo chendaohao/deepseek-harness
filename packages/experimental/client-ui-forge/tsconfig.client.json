@@ -58,7 +58,7 @@
       "path": "../../client/ui-responsive"
     },
     {
-      "path": "../../client/ui-session"
+      "path": "../../client/ui-session/tsconfig.client.json"
     },
     {
       "path": "../../client/ui-session-panel"

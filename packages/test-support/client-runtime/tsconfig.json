@@ -79,7 +79,7 @@
       "path": "../../client/ui-workspace/tsconfig.client.json"
     },
     {
-      "path": "../../client/ui-session"
+      "path": "../../client/ui-session/tsconfig.client.json"
     },
     {
       "path": "../../client/ui-settings/tsconfig.client.json"
