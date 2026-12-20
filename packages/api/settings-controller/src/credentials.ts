@@ -6,10 +6,11 @@
  */
 
 import { Context } from '@deepseek-ai/cordis'
+import Schema from '@deepseek-ai/schemastery'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
-import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { principalOf, Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
 
 /**
@@ -18,6 +19,18 @@ import { z } from 'zod'
  * keeps one authenticated request from starting unbounded provider work.
  */
 const MAX_DESCRIBE_REFS = 64
+
+/** Forwarded-write policy for the credentials namespace. */
+export interface Config {
+  /**
+   * Allow credential writes (`ctx.remote.credentials.set`/`unset`) from a
+   * forwarded (remote device) caller. Default `false`: a forwarded caller reads
+   * every credential reference and its writes refuse with
+   * `settings/forwarded-write-disabled`. Direct local callers are never
+   * affected.
+   */
+  readonly forwardedCredentialWrite?: boolean
+}
 
 const credentialRefSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
 const describeRequestSchema = z.object({
@@ -66,9 +79,40 @@ declare module '@deepseek-ai/cordis' {
  * no method here returns one.
  */
 export class CredentialsController extends TypertRemoteService {
-  /** @param ctx - Host context where a credential provider may be mounted. */
-  constructor(ctx: Context) {
+  static Config: Schema<Config> = Schema.object({
+    forwardedCredentialWrite: Schema.boolean().default(false),
+  })
+
+  private readonly forwardedCredentialWrite: boolean
+
+  /**
+   * @param ctx - Host context where a credential provider may be mounted.
+   * @param config - validated {@link Config}.
+   */
+  constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'credentialsController', { namespace: 'credentials' })
+    this.forwardedCredentialWrite = config.forwardedCredentialWrite ?? false
+  }
+
+  /** Whether this request came from a non-owner (remote device) caller. */
+  private isForwarded(): boolean {
+    return principalOf(this.ctx.invocation) !== undefined
+  }
+
+  /**
+   * The write fence every credential write passes. Forwarded requests need
+   * their own switch: this namespace holds the values the host authenticates
+   * with, so it stays closed until a deployment opens it on its own.
+   * @param method - Remote method name carried by the refusal.
+   */
+  private assertLocalWrite(method: string): void {
+    if (this.isForwarded() && !this.forwardedCredentialWrite) {
+      throw new RemoteError(
+        'settings/forwarded-write-disabled',
+        `${method}: credential writes from a forwarded (remote device) client are disabled; manage credentials on the host`,
+        {},
+      )
+    }
   }
 
   /**
@@ -85,8 +129,13 @@ export class CredentialsController extends TypertRemoteService {
     const request = parseRequest('credentials.describe', describeRequestSchema, { refs })
     const branded = request.refs.map(ref => [ref, credentialRef(ref)] as const)
     const credentials = this.provider()
-    const entries = await Promise.all(branded.map(async ([ref, key]) =>
-      [ref, projectCredentialInfo(await credentials.describe(key))] as const))
+    const readOnly = this.isForwarded() && !this.forwardedCredentialWrite
+    const entries = await Promise.all(branded.map(async ([ref, key]) => {
+      const info = await credentials.describe(key)
+      return [ref, readOnly
+        ? { ...projectCredentialInfo(info), writable: false }
+        : projectCredentialInfo(info)] as const
+    }))
     return Object.fromEntries(entries)
   }
 
@@ -99,6 +148,7 @@ export class CredentialsController extends TypertRemoteService {
    */
   @Remote
   async set(ref: string, value: string): Promise<void> {
+    this.assertLocalWrite('credentials.set')
     const request = parseRequest('credentials.set', setRequestSchema, { ref, value })
     const branded = credentialRef(request.ref)
     const credentials = this.provider()
@@ -112,6 +162,7 @@ export class CredentialsController extends TypertRemoteService {
    */
   @Remote
   async unset(ref: string): Promise<void> {
+    this.assertLocalWrite('credentials.unset')
     const request = parseRequest('credentials.unset', unsetRequestSchema, { ref })
     const branded = credentialRef(request.ref)
     const credentials = this.provider()

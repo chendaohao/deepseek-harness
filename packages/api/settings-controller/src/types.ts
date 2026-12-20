@@ -22,6 +22,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
      */
     'settings/conflict': { readonly ns: string; readonly expected: number; readonly actual: number }
     /**
+     * The request came from a non-owner (remote device) caller and the write it
+     * addressed is not open to forwarded callers: settings writes while
+     * `forwardedWrite` is off, or a credential write while
+     * `forwardedCredentialWrite` is off.
+     */
+    'settings/forwarded-write-disabled': { readonly ns?: string }
+    /**
      * The provider refused a valid credential write, for example because the
      * stored document no longer parses. The details name only the reference,
      * never the value.

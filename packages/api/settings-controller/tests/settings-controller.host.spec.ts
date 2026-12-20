@@ -1,7 +1,10 @@
 /** Remote form operations over real Cordis profile configuration. */
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { remoteErrorOf, remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  remoteErrorOf, remoteMethods,
+  type PeerId, type PeerScope, type Principal, type RemoteInvocation,
+} from '@deepseek-ai/dsh-typert-protocol'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import SettingsController from '../src/index.ts'
 import { configurationFixture } from '../../../settings/settings/tests/configuration-fixture.ts'
@@ -62,7 +65,7 @@ describe('settings Remote', () => {
   it('opens the profile patch and contains opener failure and cancellation', async () => {
     const { ctx, profile } = await configurationFixture()
     const openTextFile = vi.fn(async (_path: string, _signal: AbortSignal) => {})
-    const controller = new SettingsController(ctx, { openTextFile })
+    const controller = new SettingsController(ctx, {}, { openTextFile })
     const abort = new AbortController()
     await controller.openSettingsDocument(abort.signal)
     expect(openTextFile).toHaveBeenCalledWith(profile.patchPath, abort.signal)
@@ -77,7 +80,7 @@ describe('settings Remote', () => {
     const prepared = Promise.withResolvers<string>()
     vi.spyOn(ctx.settings, 'prepareDocument').mockReturnValue(prepared.promise)
     const openTextFile = vi.fn(async (_path: string, _signal: AbortSignal) => {})
-    const controller = new SettingsController(ctx, { openTextFile })
+    const controller = new SettingsController(ctx, {}, { openTextFile })
     const abort = new AbortController()
     const opening = controller.openSettingsDocument(abort.signal)
     abort.abort()
@@ -106,7 +109,7 @@ it('reports a form removed after its write committed', async () => {
 it('classifies document preparation failures and cancellation during opening', async () => {
   const { ctx } = await configurationFixture({ hmr: false })
   let abort = new AbortController()
-  const controller = new SettingsController(ctx, { openTextFile: async () => {
+  const controller = new SettingsController(ctx, {}, { openTextFile: async () => {
     abort.abort(); throw new Error('opening cancelled')
   } })
   const prepare = vi.spyOn(ctx.settings, 'prepareDocument')
@@ -116,4 +119,57 @@ it('classifies document preparation failures and cancellation during opening', a
   await expect(controller.openSettingsDocument(abort.signal)).rejects.toMatchObject({ code: 'gateway/cancelled' })
   abort = new AbortController()
   await expect(controller.openSettingsDocument(abort.signal)).rejects.toMatchObject({ code: 'gateway/cancelled' })
+})
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface PrincipalMap {
+    /** Test-only remote device caller for the forwarded-write fence. */
+    'test-remote-device': { readonly kind: 'test-remote-device' }
+  }
+}
+
+const REMOTE_DEVICE: Principal = { kind: 'test-remote-device' }
+
+/** The invocation a Gateway binds while dispatching one Remote call from `principal`. */
+function invocationOf(ctx: Context, principal: Principal, namespace: string, method: string): RemoteInvocation {
+  const peer: PeerScope = {
+    id: 'fence-peer' as PeerId,
+    ctx,
+    principal,
+    interactions: 'answer',
+    signal: new AbortController().signal,
+    dispose: async () => {},
+  }
+  return {
+    request: { namespace, method, args: {} },
+    service: namespace,
+    peer,
+    signal: new AbortController().signal,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  }
+}
+
+describe('the forwarded-write fence on settings writes', () => {
+  it('reports writable false and refuses every write for a remote device caller', async () => {
+    const { ctx, controller } = await boot()
+    const forwarded = ctx.extend({ invocation: invocationOf(ctx, REMOTE_DEVICE, 'settings', 'update') }).settingsController
+    expect(forwarded.describe().writable).toBe(false)
+    expect(controller.describe().writable).toBe(true)
+    for (const call of [
+      () => forwarded.update('first', { count: 3 }, undefined),
+      () => forwarded.replace('first', { ordinary: 'fixed', count: 3 }, undefined),
+      () => forwarded.mutate('first', [], undefined),
+    ]) {
+      await expect(call()).rejects.toMatchObject({ code: 'settings/forwarded-write-disabled' })
+    }
+  })
+
+  it('lets forwarded writes through once forwardedWrite is on', async () => {
+    const fixture = await configurationFixture()
+    await fixture.ctx.plugin(SettingsController, { forwardedWrite: true })
+    const forwarded = fixture.ctx.extend({ invocation: invocationOf(fixture.ctx, REMOTE_DEVICE, 'settings', 'update') }).settingsController
+    expect(forwarded.describe().writable).toBe(true)
+    const written = await forwarded.update('first', { count: 3 }, undefined)
+    expect(written.value).toMatchObject({ count: 3 })
+  })
 })

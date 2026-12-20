@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
-import { remoteErrorOf, remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  remoteErrorOf, remoteMethods,
+  type PeerId, type PeerScope, type Principal, type RemoteInvocation,
+} from '@deepseek-ai/dsh-typert-protocol'
 import CredentialsController from '../src/credentials.ts'
 import { MemoryCredentials } from '../../../credentials/credentials/tests/memory.ts'
 
@@ -135,5 +138,56 @@ describe('the credentials Remote namespace a configuration surface calls', () =>
     const controller = await boot({}, LiteralRejectingCredentials)
     const failure = await controller.set('DEEPSEEK_API_KEY', 'sk-live').catch((error: unknown) => error)
     expect(remoteErrorOf(failure)?.message).toBe('the store refused')
+  })
+})
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface PrincipalMap {
+    /** Test-only remote device caller for the credentials forwarded-write fence. */
+    'test-remote-device-credentials': { readonly kind: 'test-remote-device-credentials' }
+  }
+}
+
+const REMOTE_DEVICE_CREDENTIALS: Principal = { kind: 'test-remote-device-credentials' }
+
+/** The invocation a Gateway binds while dispatching one credentials Remote call. */
+function credentialsInvocationOf(ctx: Context, method: string): RemoteInvocation {
+  const peer: PeerScope = {
+    id: 'credentials-fence-peer' as PeerId,
+    ctx,
+    principal: REMOTE_DEVICE_CREDENTIALS,
+    interactions: 'answer',
+    signal: new AbortController().signal,
+    dispose: async () => {},
+  }
+  return {
+    request: { namespace: 'credentials', method, args: {} },
+    service: 'credentials',
+    peer,
+    signal: new AbortController().signal,
+    uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+  }
+}
+
+describe('the forwarded-write fence on credentials', () => {
+  it('reports every reference non-writable and refuses set/unset for a remote device caller', async () => {
+    const ctx = new Context()
+    await ctx.plugin(MemoryCredentials, { DEEPSEEK_API_KEY: 'sk-seed' })
+    await ctx.plugin(CredentialsController)
+    const forwarded = ctx.extend({ invocation: credentialsInvocationOf(ctx, 'set') }).credentialsController
+    const described = await forwarded.describe(['DEEPSEEK_API_KEY'])
+    expect(described.DEEPSEEK_API_KEY?.writable).toBe(false)
+    expect((await ctx.credentialsController.describe(['DEEPSEEK_API_KEY'])).DEEPSEEK_API_KEY?.writable).toBe(true)
+    await expect(forwarded.set('DEEPSEEK_API_KEY', 'sk-live')).rejects.toMatchObject({ code: 'settings/forwarded-write-disabled' })
+    await expect(forwarded.unset('DEEPSEEK_API_KEY')).rejects.toMatchObject({ code: 'settings/forwarded-write-disabled' })
+  })
+
+  it('lets forwarded credential writes through once forwardedCredentialWrite is on', async () => {
+    const ctx = new Context()
+    await ctx.plugin(MemoryCredentials)
+    await ctx.plugin(CredentialsController, { forwardedCredentialWrite: true })
+    const forwarded = ctx.extend({ invocation: credentialsInvocationOf(ctx, 'set') }).credentialsController
+    await forwarded.set('DEEPSEEK_API_KEY', 'sk-live')
+    expect((await forwarded.describe(['DEEPSEEK_API_KEY'])).DEEPSEEK_API_KEY).toMatchObject({ configured: true, writable: true })
   })
 })

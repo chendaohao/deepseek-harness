@@ -7,6 +7,7 @@
  */
 
 import { Context } from '@deepseek-ai/cordis'
+import Schema from '@deepseek-ai/schemastery'
 import {
   openNativeTextFile,
 } from '@deepseek-ai/dsh-native-command'
@@ -14,7 +15,7 @@ import type { SettingsDescriptor, SettingsPathOp, SettingsForms } from '@deepsee
 import type {
   SettingsDescribeValue, SettingsNamespaceView, SettingsPathOpView,
 } from '@deepseek-ai/dsh-settings/types'
-import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { principalOf, Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { z } from 'zod'
 import { CredentialsController } from './credentials.ts'
@@ -26,6 +27,28 @@ export { ModelController } from './models.ts'
 export type * from './types.ts'
 
 const settingsNamespaceRequestSchema = z.object({ ns: z.string().min(1) })
+
+/** Forwarded-write policy. */
+export interface Config {
+  /**
+   * Allow settings writes from a forwarded (remote device) caller. Default
+   * `false`: a forwarded caller reads everything but every write refuses with
+   * `settings/forwarded-write-disabled`. Direct local callers are never
+   * affected. Opening this switch grants remote devices the same write reach
+   * the desktop has — including permission presets — minus credential values,
+   * which have their own switch below.
+   */
+  readonly forwardedWrite?: boolean
+  /**
+   * Allow credential writes (`ctx.remote.credentials.set`/`unset`) from a
+   * forwarded (remote device) caller. Default `false`: a forwarded caller reads
+   * every credential reference and its writes refuse with
+   * `settings/forwarded-write-disabled`. Independent of
+   * {@link forwardedWrite}, which never reaches credential values. Direct local
+   * callers are never affected.
+   */
+  readonly forwardedCredentialWrite?: boolean
+}
 
 /** Read abort state afresh after an awaited provider or opener call. */
 function isAborted(signal: AbortSignal): boolean {
@@ -75,7 +98,14 @@ declare module '@deepseek-ai/cordis' {
  * `settings/conflict` or `settings/rejected` with the service's message.
  */
 export class SettingsController extends TypertRemoteService {
+  static Config: Schema<Config> = Schema.object({
+    forwardedWrite: Schema.boolean().default(false),
+    forwardedCredentialWrite: Schema.boolean().default(false),
+  })
+
   private readonly openTextFile: (path: string, signal: AbortSignal) => Promise<void>
+  private readonly forwardedWrite: boolean
+  private readonly forwardedCredentialWrite: boolean
 
   /**
    * Register the settings namespace and mount the credentials and models
@@ -84,12 +114,32 @@ export class SettingsController extends TypertRemoteService {
    * missing-provider diagnostic; models is registered only while the LLM
    * registry and the Agent default-model service are present.
    * @param ctx - Host context where settings and credential providers may be mounted.
+   * @param config - validated {@link Config}.
+   * @param internals - host integrations replaceable by direct unit tests.
    */
-  constructor(ctx: Context, internals: SettingsControllerInternals = {}) {
+  constructor(ctx: Context, config: Config = {}, internals: SettingsControllerInternals = {}) {
     super(ctx, 'settingsController', { namespace: 'settings' })
     this.openTextFile = internals.openTextFile ?? openNativeTextFile
-    ctx.plugin(CredentialsController)
+    this.forwardedWrite = config.forwardedWrite ?? false
+    this.forwardedCredentialWrite = config.forwardedCredentialWrite ?? false
+    ctx.plugin(CredentialsController, { forwardedCredentialWrite: this.forwardedCredentialWrite })
     ctx.plugin(ModelController)
+  }
+
+  /** Whether this request came from a non-owner (remote device) caller. */
+  private isForwarded(): boolean {
+    return principalOf(this.ctx.invocation) !== undefined
+  }
+
+  /** The write fence every write method passes: a forwarded request needs the switch. */
+  private assertWriteAllowed(): void {
+    if (this.isForwarded() && !this.forwardedWrite) {
+      throw new RemoteError(
+        'settings/forwarded-write-disabled',
+        'settings writes from a forwarded (remote device) client are disabled; enable settingsController.forwardedWrite to allow them',
+        {},
+      )
+    }
   }
 
   /**
@@ -102,7 +152,7 @@ export class SettingsController extends TypertRemoteService {
   describe(): SettingsDescribeValue {
     const settings = this.provider()
     return {
-      writable: settings.writable,
+      writable: settings.writable && (!this.isForwarded() || this.forwardedWrite),
       hasDocument: true,
       namespaces: settings.describe({ redactSecrets: true }).map(namespaceView),
     }
@@ -194,6 +244,7 @@ export class SettingsController extends TypertRemoteService {
     input: Record<string, JsonValue> | SettingsPathOpView[],
     expectedRevision: number | undefined,
   ): Promise<SettingsNamespaceView> {
+    this.assertWriteAllowed()
     const parsed = settingsNamespaceRequestSchema.safeParse({ ns })
     if (!parsed.success) {
       throw new RemoteError('gateway/bad-request', `invalid payload for settings.${mode}`, { issues: parsed.error.issues })
