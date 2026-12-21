@@ -56,8 +56,8 @@ function reducedMotion(): string {
 
 describe('SidebarRoot.module.css', () => {
   it('uses a compact expanded navigation gap without shrinking the collapsed rail spacing', () => {
-    expect(declarations('.panelList')?.get('gap')).toBe('2px')
-    expect(declarations('.collapsed .panelList')?.get('gap')).toBe('12px')
+    expect(declarations('.panelRows')?.get('gap')).toBe('2px')
+    expect(declarations('.collapsed .panelRows')?.get('gap')).toBe('12px')
   })
 
   it('fits expanded navigation into 32px rows while retaining 36px rail controls', () => {

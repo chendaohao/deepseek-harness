@@ -36,6 +36,8 @@ export interface WorkspaceSection {
   readonly label: () => string
   /** Header glyph; `folder` when omitted. */
   readonly icon?: WorkspaceSectionIcon
+  /** Non-blank Session rows shown before the section folds the rest behind its overflow row; the browser default when omitted. */
+  readonly watermarkBase?: number
   /** Session ids this section shows, in display order. */
   readonly sessions: (input: WorkspaceSectionInput) => readonly SessionId[]
 }
@@ -58,6 +60,9 @@ export class WorkspaceSectionRegistry {
    */
   register(section: WorkspaceSection): () => void {
     if (this.entries.has(section.id)) throw new Error(`Duplicate workspace section: ${section.id}`)
+    if (section.watermarkBase !== undefined && (!Number.isInteger(section.watermarkBase) || section.watermarkBase < 1)) {
+      throw new Error(`workspace section ${section.id}: watermarkBase must be a positive integer`)
+    }
     this.entries.set(section.id, section)
     this.publish()
     return () => {

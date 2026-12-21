@@ -277,6 +277,14 @@ export interface Config {
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /** Positive integral maximum of subsequent Assistant chunks per follow batch; 1 keeps every frame single. */
+  readonly assistantStreamBatchSize?: number
+  /**
+   * Positive integral milliseconds a partial Assistant batch may wait for the
+   * next chunk before it is delivered on its own. Bounds streaming latency when
+   * a producer is slower than batch size; the frame count per message is unaffected.
+   */
+  readonly assistantStreamBatchDelayMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-session-controller -->
@@ -2726,12 +2734,27 @@ export interface Config {
    * over plain HTTP.
    */
   tls?: TlsConfig
-  /** Response compression for socket-backed HTTP requests. @default 'none' */
-  compression?: 'none' | 'gzip'
-  /** Gzip DEFLATE level from 0 through 9. @default 1 */
-  compressionLevel?: number
-  /** Minimum known response length eligible for gzip; unknown-length streams are eligible. @default 1024 */
+  /**
+   * Response compression: 'auto' negotiates per request (brotli preferred,
+   * gzip fallback), 'br' and 'gzip' force a codec when the client accepts it,
+   * 'none' disables. SSE and other non-compressible bodies always pass
+   * through uncompressed. @default 'none'
+   */
+  compression?: CompressionMode
+  /**
+   * Minimum body size in bytes before compression applies; smaller known
+   * bodies ship identity (the codec setup would cost more than it saves).
+   * @default 1024
+   */
   compressionThresholdBytes?: number
+  /**
+   * Codec effort, on the numeric scale the negotiated codec defines: brotli
+   * quality 0-11, gzip level 0-9. One value serves both codecs because a
+   * deployment picks a quality, not a per-codec pair. zlib's own brotli
+   * default is 11, a file-compression setting; the default here is 5.
+   * @default 5
+   */
+  compressionQuality?: number
 }
 
 /**
@@ -2745,6 +2768,9 @@ export interface TlsConfig {
   /** Private key file for the chain's leaf certificate; unencrypted PEM. */
   keyFile: string
 }
+
+/** User-facing compression modes. 'auto' negotiates; 'br'/'gzip' force a codec when the client accepts it; 'none' disables. */
+export type CompressionMode = 'auto' | 'br' | 'gzip' | 'none'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-host-webserver -->
 

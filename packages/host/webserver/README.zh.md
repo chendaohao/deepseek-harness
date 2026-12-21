@@ -38,7 +38,7 @@ kind: "package-reference"
 
 `host` 接受本机某个接口的一个具体 IPv4 或 IPv6 字面量——例如容器自身来自 `hostname -i` 的 Pod 地址。回环字面量（127/8 内的任意地址、`::1`，或二者的 mapped 形式）把服务器留在本机；其他任何字面量都会在该地址所属网络上提供 HTTP，除非设置 `tls`，否则为明文。未指定地址——包括 Linux 视为 IPv4 any 的 IPv4-mapped 形式——会在加载时被拒绝，而不是一次性打开每个网络接口的端口。`port` 为 0 时请求 OS 分配端口；之后用 `ctx.webServer.port` 读取正在监听的端口，导出的 `isLoopbackHost(host)` 与 `isWildcardHost(host)` 按解析后的地址值分类，因此 mapped 或带 zone 的写法会按其指名的地址分类。点分四段式的 IPv6 尾部表示该地址自身的低 32 位，与 `listen` 的读法完全一致：`::0.0.0.1` 是回环 `::1`，而 `::127.0.0.1` 是非回环的 `::7f00:1`；`normalizeBindAddress(host)` 返回该地址的文本——真正 mapped 的 `::ffff:127.0.0.1` 为 `127.0.0.1`，`::0.0.0.1` 与 `::1%lo` 为 `::1`——可直接用作 URL host。`bindUrlHost(host)` 把该文本写成 URL host（IPv6 加方括号），对 URL 无法携带的非回环带 zone 地址返回 `undefined`；`ctx.webServer.getOrigin()` 把它与协议、监听端口组合成本机客户端访问的根 URL，在端口绑定之前或没有 URL 形式时抛错。
 
-设置 `compression: 'gzip'` 可以包装符合条件的 socket-backed 响应，而不改变 route API。客户端必须接受 gzip，且媒体类型必须可压缩或为 `multipart/form-data`；已知长度小于 `compressionThresholdBytes` 的响应保持未压缩，未知长度的流则立即符合条件。已有编码、`Cache-Control: no-transform`、range 响应、SSE（Server-Sent Events）、ZIP 与已打包的 `.gz` Worker image 均保持不变。随附 Web bundle 使用 level 1 与 1024 字节阈值；其他组合默认不压缩。
+设置 `compression` 可以包装符合条件的 socket-backed 响应，而不改变 route API：`'auto'` 按请求协商（优先 brotli，回退 gzip），`'br'` 与 `'gzip'` 在客户端接受时强制使用该编码，`'none'` 关闭压缩。处理器的 `setHeader`、`appendHeader` 与 `removeHeader` 调用与其余待提交头一同落地。客户端必须接受所选编码，且媒体类型必须可压缩或为 `multipart/form-data`；已知长度小于 `compressionThresholdBytes` 的响应保持未压缩，未知长度的流则立即符合条件。已有编码、`Cache-Control: no-transform`、range 响应、SSE（Server-Sent Events）、ZIP 与已打包的 `.gz` Worker image 均保持不变。随附 Web bundle 使用 `compression: 'auto'`、`compressionQuality` 5 与 1024 字节阈值，可通过 `DSH_WEB_COMPRESSION` 与 `DSH_WEB_COMPRESSION_QUALITY` 覆盖；库组合默认 `'none'`。`compressionQuality` 是两种编码共用的一档力度（brotli 0-11，gzip 高于 9 时截断），且每个请求都会新建编解码器。
 
 ### 服务 HTTPS
 
@@ -62,7 +62,7 @@ WebServer 事件以发起它的 WebServer 为 Cordis subject。普通监听器�
 
 `register(route)` 添加具名的 `exact`／`prefix` HTTP route，`registerUpgrade(route)` 为精确 pathname 添加 upgrade route，两者返回的 disposer 都会移除注册。同一张表内的重复路径会抛错——route 模式是组合层约定，冲突即配置错误。HTTP 匹配先在整张表中匹配精确 route，再匹配最长前缀，最后交给回退；upgrade 只做精确匹配，未命中连接直接关闭。
 
-具名路由可以使用 `resource(request, peer?)` 代替 `handler`，将 Fetch `Request` 映射为 `Response`。准入后仅 `GET` 与 `HEAD` 可到达 resource；其他方法返回带 `Allow: GET, HEAD` 的405，不读取正文。resource 接收准入 Peer（若有）与客户端请求头；URL 将请求目标按占位 origin 解析，客户端 authority 保留在 `host` 中。响应按背压及与 handler 相同的 gzip 规则发送；`HEAD` 不发送正文，断开会中止 `request.signal` 并取消正文。`readResource(request, peer)` 使用显式准入的 Peer 在进程内分发，不检查 Cookie、Host 或 Origin，但解析出的 `deny` 返回403。它遵循 HTTP 匹配顺序，对 handler 或未认领回退返回404，对非 GET/HEAD 读取返回405；HEAD 读取不返回正文。
+具名路由可以使用 `resource(request, peer?)` 代替 `handler`，将 Fetch `Request` 映射为 `Response`。准入后仅 `GET` 与 `HEAD` 可到达 resource；其他方法返回带 `Allow: GET, HEAD` 的405，不读取正文。resource 接收准入 Peer（若有）与客户端请求头；URL 将请求目标按占位 origin 解析，客户端 authority 保留在 `host` 中。响应按背压及与 handler 相同的压缩规则发送；`HEAD` 不发送正文，断开会中止 `request.signal` 并取消正文。`readResource(request, peer)` 使用显式准入的 Peer 在进程内分发，不检查 Cookie、Host 或 Origin，但解析出的 `deny` 返回403。它遵循 HTTP 匹配顺序，对 handler 或未认领回退返回404，对非 GET/HEAD 读取返回405；HEAD 读取不返回正文。
 
 HTTP 请求在路由查找前经过 `webserver/request(request, response, next)`。监听器拥有响应或等待 `next()`，请求错误处理器容纳中间件异常。匹配后，HTTP 与 upgrade 路由解析 `auth`，可为固定策略或读取请求事实的同步选择器。默认 `required` 要求存活 Peer；`anonymous` 免凭据；`deny` 不分发，直接返回403。其余策略通过同步 `webserver/authorize(request, policy)` 采用首个决策。无人决策时匿名放行，认证返回503。HTTP 与 upgrade 的准入拒绝响应均携带 `Cache-Control: no-store`。Connection 提供来源检查与有序凭据验证；来源检查同样适用于匿名路由。HTTP handler 接收 `(req, res, peer?)`，upgrade 接收 `(req, socket, head, peer?)`，resource 保留已有 Peer 参数。进程内读取不触发此事件。
 

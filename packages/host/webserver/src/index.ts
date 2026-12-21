@@ -15,9 +15,9 @@ import type { Duplex } from 'node:stream'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
-import compressionMiddleware from 'compression'
 import ipaddr from 'ipaddr.js'
-import Negotiator from 'negotiator'
+import { DEFAULT_BROTLI_QUALITY, DEFAULT_COMPRESSION_THRESHOLD_BYTES, maybeCompressResponse, pickEncoding } from './compress.ts'
+import type { CompressionMode } from './compress.ts'
 import { renderIndexInjections } from './injections.ts'
 import type { IndexInjection } from './types.ts'
 
@@ -185,29 +185,36 @@ export interface Config {
    * over plain HTTP.
    */
   tls?: TlsConfig
-  /** Response compression for socket-backed HTTP requests. @default 'none' */
-  compression?: 'none' | 'gzip'
-  /** Gzip DEFLATE level from 0 through 9. @default 1 */
-  compressionLevel?: number
-  /** Minimum known response length eligible for gzip; unknown-length streams are eligible. @default 1024 */
+  /**
+   * Response compression: 'auto' negotiates per request (brotli preferred,
+   * gzip fallback), 'br' and 'gzip' force a codec when the client accepts it,
+   * 'none' disables. SSE and other non-compressible bodies always pass
+   * through uncompressed. @default 'none'
+   */
+  compression?: CompressionMode
+  /**
+   * Minimum body size in bytes before compression applies; smaller known
+   * bodies ship identity (the codec setup would cost more than it saves).
+   * @default 1024
+   */
   compressionThresholdBytes?: number
+  /**
+   * Codec effort, on the numeric scale the negotiated codec defines: brotli
+   * quality 0-11, gzip level 0-9. One value serves both codecs because a
+   * deployment picks a quality, not a per-codec pair. zlib's own brotli
+   * default is 11, a file-compression setting; the default here is 5.
+   * @default 5
+   */
+  compressionQuality?: number
 }
 
 const DEFAULT_COMPRESSION = 'none' as const
-const DEFAULT_COMPRESSION_LEVEL = 1
-const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 1024
 
 interface ResolvedConfig extends Config {
-  compression: 'none' | 'gzip'
-  compressionLevel: number
+  compression: CompressionMode
   compressionThresholdBytes: number
+  compressionQuality: number
 }
-
-type NodeMiddleware = (
-  req: IncomingMessage,
-  res: ServerResponse,
-  next: () => void,
-) => void
 
 /** Dotted-quad tail of the IPv6 mixed notation: `::0.0.0.1`, `1:2:3:4:5:6:127.0.0.1`. */
 const IPV4_TAIL = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
@@ -305,34 +312,19 @@ export function bindUrlHost(host: string): string | undefined {
   return isIP(text) === 6 ? `[${text}]` : text
 }
 
-function createGzipMiddleware(config: ResolvedConfig): NodeMiddleware {
-  // `compression` is typed for Express, but its runtime uses only the
-  // node:http request and response members supplied here.
-  const middleware = compressionMiddleware({
-    level: config.compressionLevel,
-    threshold: config.compressionThresholdBytes,
-    filter(request, response) {
-      if (response.getHeader('content-range') !== undefined) return false
-      const contentType = response.getHeader('content-type')
-      if (typeof contentType === 'string' && contentType.toLowerCase().startsWith('text/event-stream')) return false
-      if (typeof contentType === 'string' && /^multipart\/form-data(?:;|$)/i.test(contentType)) return true
-      return compressionMiddleware.filter(request, response)
-    },
-  }) as NodeMiddleware
-
-  return (req, res, next) => {
-    // The Web Worker tunnel has no socket and transfers identity bytes.
-    if ((res as { socket?: unknown }).socket === undefined) {
-      next()
-      return
-    }
-    const encoding = new Negotiator(req).encoding(['gzip', 'identity'])
-    const gzipRequest = Object.create(req) as IncomingMessage
-    Object.defineProperty(gzipRequest, 'headers', {
-      value: { ...req.headers, 'accept-encoding': encoding === 'gzip' ? 'gzip' : 'identity' },
-    })
-    middleware(gzipRequest, res, next)
-  }
+/**
+ * Give a compression facade the transport of the response it wraps. The facade
+ * forwards the writable and header surface but not `socket`, and the writer
+ * uses that to tell a socket-backed exchange (headers may leave early) from the
+ * Web Worker tunnel, which sends them with its first chunk.
+ * @param target - the response handed to the route.
+ * @param response - the node:http response `target` wraps.
+ * @returns `target`, carrying `response`'s socket.
+ */
+function withTransport(target: ServerResponse, response: ServerResponse): ServerResponse {
+  if (target === response) return target
+  Object.defineProperty(target, 'socket', { get: () => response.socket })
+  return target
 }
 
 /**
@@ -391,26 +383,40 @@ async function writeResponse(res: ServerResponse, response: Response, head: bool
   }
   if (signal.aborted) cancel()
   else signal.addEventListener('abort', cancel, { once: true })
-  // One drain/close listener pair per response: the gzip middleware forwards
-  // `on('drain')` to its zlib stream but not `off`, so a listener added per
-  // backpressure wait would stay on that stream. The `off('drain')` below is
-  // likewise a no-op under gzip; the one listener goes with that response's
-  // zlib stream.
+  // A backpressure wait ends on the drain of whichever stream took the write:
+  // the compression codec for a compressed response, the socket otherwise —
+  // waiting on the socket alone would hang a compressed body, whose codec
+  // output lags its writable side. The drain listener lives for one wait, so a
+  // long body leaves none behind; close ends the wait too.
   let resume: (() => void) | undefined
+  let closed = false
   const wake = (): void => {
+    closed = true
     const waiting = resume
     resume = undefined
     waiting?.()
   }
-  res.on('drain', wake)
   res.on('close', wake)
+  // Both facts change while a read or drain wait is pending, so they are read
+  // through a call instead of being narrowed to their pre-await values.
+  const stalled = (): boolean => closed || signal.aborted
   try {
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-      if (!res.write(chunk.value) && !signal.aborted) await new Promise<void>((resolve) => { resume = resolve })
+      if (res.write(chunk.value)) continue
+      // A closed exchange never drains, so a client that left ends the loop
+      // here rather than waiting for an event the socket can no longer emit.
+      if (stalled()) break
+      // One pending wait per response: the listener fires once and goes with
+      // the stream that reported the backpressure.
+      await new Promise<void>((resolve) => {
+        resume = () => { resolve() }
+        res.once('drain', resume)
+      })
+      resume = undefined
+      if (stalled()) break
     }
   } finally {
     signal.removeEventListener('abort', cancel)
-    res.off('drain', wake)
     res.off('close', wake)
   }
 }
@@ -440,9 +446,14 @@ export class WebServer extends Service {
       certFile: z.string().required(),
       keyFile: z.string().required(),
     }).default(undefined as never),
-    compression: z.union([z.const('none'), z.const('gzip')]).default(DEFAULT_COMPRESSION),
-    compressionLevel: z.number().step(1).min(0).max(9).default(DEFAULT_COMPRESSION_LEVEL),
-    compressionThresholdBytes: z.natural().default(DEFAULT_COMPRESSION_THRESHOLD_BYTES),
+    compression: z.union([
+      z.const('auto'),
+      z.const('br'),
+      z.const('gzip'),
+      z.const('none'),
+    ]).default(DEFAULT_COMPRESSION),
+    compressionThresholdBytes: z.natural().min(0).default(DEFAULT_COMPRESSION_THRESHOLD_BYTES),
+    compressionQuality: z.natural().max(11).default(DEFAULT_BROTLI_QUALITY),
   })
 
   private readonly exact = new Map<string, WebRoute | WebResourceRoute>()
@@ -461,15 +472,19 @@ export class WebServer extends Service {
   private fallback: WebFallback | undefined
   private server!: Server
   private listenedPort: number | undefined
-  private readonly gzip: NodeMiddleware | undefined
   private readonly tlsConfig: TlsConfig | undefined
+  private readonly compression: CompressionMode
+  private readonly compressionThresholdBytes: number
+  private readonly compressionQuality: number
 
   constructor(ctx: Context, private config: Config) {
     super(ctx, 'webServer')
     const resolved = config as ResolvedConfig
     // Schemastery passes an explicit `tls: null` through; only a real object serves TLS.
     this.tlsConfig = resolved.tls ?? undefined
-    this.gzip = resolved.compression === 'gzip' ? createGzipMiddleware(resolved) : undefined
+    this.compression = resolved.compression
+    this.compressionThresholdBytes = resolved.compressionThresholdBytes
+    this.compressionQuality = resolved.compressionQuality
   }
 
   /** The listening port (the OS-assigned value when config.port is 0), or `undefined` before `listen` binds. */
@@ -645,20 +660,25 @@ export class WebServer extends Service {
     // client dropping mid-body). Per-request failures log and answer 400 —
     // never a process exit.
     const listener = (req: IncomingMessage, res: ServerResponse): void => {
-      const next = (): void => {
-        const dispatch = async (): Promise<void> => { await this.ctx.waterfall(this, 'webserver/request', req, res, () => handle(req, res)) }
-        void dispatch().catch((err: unknown) => {
-          this.ctx.logger.warn(err instanceof Error ? err : new Error(String(err)))
-          if (res.headersSent) {
-            res.destroy()
-            return
-          }
-          res.writeHead(400)
-          res.end()
-        })
-      }
-      if (this.gzip === undefined) next()
-      else this.gzip(req, res, next)
+      // Negotiated before routing so a handler's setHeader/appendHeader calls
+      // land on the facade that defers header commitment to the first write.
+      // The Web Worker tunnel has no socket and transfers identity bytes.
+      const encoding = (res as { socket?: unknown }).socket === undefined
+        ? undefined
+        : pickEncoding(req.headers['accept-encoding'], this.compression)
+      const target = encoding === undefined
+        ? res
+        : withTransport(maybeCompressResponse(res, encoding, this.compressionThresholdBytes, this.compressionQuality), res)
+      const dispatch = async (): Promise<void> => { await this.ctx.waterfall(this, 'webserver/request', req, target, () => handle(req, target)) }
+      void dispatch().catch((err: unknown) => {
+        this.ctx.logger.warn(err instanceof Error ? err : new Error(String(err)))
+        if (target.headersSent) {
+          target.destroy()
+          return
+        }
+        target.writeHead(400)
+        target.end()
+      })
     }
     const tls = this.tlsConfig
     // Disposal waits for in-flight acquisition and closes any listener it produces.

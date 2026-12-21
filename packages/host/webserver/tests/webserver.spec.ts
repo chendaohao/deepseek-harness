@@ -113,7 +113,7 @@ async function loadComposition(
     ...(gzip
       ? [
         '    compression: gzip',
-        '    compressionLevel: 1',
+        '    compressionQuality: 5',
         '    compressionThresholdBytes: 16',
       ]
       : []),
@@ -610,11 +610,14 @@ describe('real Loader composition', () => {
       host: '127.0.0.1',
       port: 0,
       compression: 'none',
-      compressionLevel: 1,
       compressionThresholdBytes: 1024,
+      compressionQuality: 5,
     })
     expect(() => HttpServer.Config({
-      host: '127.0.0.1', port: 0, compressionLevel: 10,
+      host: '127.0.0.1', port: 0, compressionQuality: 12,
+    })).toThrow()
+    expect(() => HttpServer.Config({
+      host: '127.0.0.1', port: 0, compressionThresholdBytes: -1,
     })).toThrow()
 
     const loaded = await loadComposition(0, true)
@@ -677,7 +680,7 @@ describe('real Loader composition', () => {
     expect(compressed).toMatchObject({ status: 200, body: body.slice(0, 80) })
     expect(compressed.headers.get('content-encoding')).toBe('gzip')
     expect(compressed.headers.get('content-length')).toBeNull()
-    expect(compressed.headers.get('vary')).toBe('Accept-Encoding')
+    expect(compressed.headers.get('vary')?.toLowerCase()).toBe('accept-encoding')
     const streamed = await request(server.port, '/stream', { headers: { 'accept-encoding': 'gzip' } })
     expect(streamed).toMatchObject({ body: body.slice(0, 80) })
     expect(streamed.headers.get('content-encoding')).toBe('gzip')
@@ -685,10 +688,10 @@ describe('real Loader composition', () => {
       .headers.get('content-encoding')).toBeNull()
 
     const identity = await request(server.port, '/text', {
-      headers: { 'accept-encoding': 'gzip;q=0.5, identity;q=1' },
+      headers: { 'accept-encoding': 'gzip;q=0, identity;q=1' },
     })
     expect(identity.headers.get('content-encoding')).toBeNull()
-    expect(identity.headers.get('vary')).toBe('Accept-Encoding')
+    expect(identity.headers.get('vary')).toBeNull()
     expect((await request(server.port, '/events', { headers: { 'accept-encoding': 'gzip' } }))
       .headers.get('content-encoding')).toBeNull()
     expect((await request(server.port, '/archive', { headers: { 'accept-encoding': 'gzip' } }))
@@ -709,8 +712,8 @@ describe('real Loader composition', () => {
     expect(resourceHead).toMatchObject({ status: 200, body: '' })
     expect(resourceHead.headers.get('content-type')).toBe('text/plain; charset=utf-8')
 
-    // Many backpressure waits on one gzip response leave no listeners behind:
-    // the middleware forwards drain listeners to its zlib stream.
+    // Many backpressure waits on one compressed response leave no listeners
+    // behind: the facade routes drain listeners to the codec's writable side.
     const warnings: Error[] = []
     const onWarning = (warning: Error): void => { warnings.push(warning) }
     process.on('warning', onWarning)
@@ -996,8 +999,9 @@ describe('real Loader composition', () => {
   it('cancels a resource body when a socketless carrier aborts mid-response', { timeout: 60_000 }, async () => {
     // The Web Worker tunnel feeds synthesized exchanges to the request listener.
     // Its abort marks the response ended before emitting close, and a write after
-    // abort returns false without a later drain.
-    const loaded = await loadComposition()
+    // abort returns false without a later drain. Compression stays disabled for
+    // this carrier even when the request accepts gzip.
+    const loaded = await loadComposition(0, true)
     const server = loaded.webServer
     const cancelled = Promise.withResolvers<undefined>()
     const firstChunk = Promise.withResolvers<undefined>()
@@ -1026,7 +1030,9 @@ describe('real Loader composition', () => {
       off: (event: string, listener: () => void) => { listeners.get(event)?.delete(listener); return res },
     }
     const httpServer = Reflect.get(server, 'server') as { emit(event: 'request', req: object, res: object): boolean }
-    httpServer.emit('request', { url: '/tunnel', method: 'GET', headers: { host: 'tunnel.invalid' } }, res)
+    httpServer.emit('request', {
+      url: '/tunnel', method: 'GET', headers: { host: 'tunnel.invalid', 'accept-encoding': 'gzip' },
+    }, res)
     await vi.waitFor(() => { expect(listeners.get('close')?.size ?? 0).toBeGreaterThan(0) })
     finished = true
     for (const listener of [...(listeners.get('close') ?? [])]) listener()
@@ -1163,8 +1169,8 @@ describe('real Loader composition', () => {
       port: 0,
       tls,
       compression: 'none',
-      compressionLevel: 1,
       compressionThresholdBytes: 1024,
+      compressionQuality: 5,
     })
 
     const loaded = await loadComposition(0, false, '127.0.0.1', tls)

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { AssistantStreamAccumulator } from '@deepseek-ai/dsh-llm'
 import type { LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { SessionAssistantStreamAccumulator } from '../src/assistant-stream.ts'
@@ -53,5 +54,93 @@ describe('SessionAssistantStreamAccumulator', () => {
       outcome: { kind: 'abandoned' },
     }, SessionSeq(9))
     expect(accumulator.snapshot()).toEqual({ revision: 5 })
+  })
+
+  it('answers a reported Assistant position with metadata only when it still matches', () => {
+    const accumulator = new SessionAssistantStreamAccumulator()
+    const attemptId = brandString<LlmAttemptId>('session:1')
+    accumulator.accept({ type: 'start', attemptId, revision: 1, turn: 1, step: 1 }, SessionSeq(5))
+    accumulator.accept({
+      type: 'chunk', attemptId, revision: 2, index: 0,
+      time: 4, chunk: { type: 'text-delta', index: 0, text: 'a' },
+    }, SessionSeq(5))
+    const cursor = {
+      attemptId, startedAfterSeq: SessionSeq(5), revision: 2, nextIndex: 1,
+    } as const
+
+    const resumed = accumulator.opening(cursor, true)
+    expect(resumed.outcome).toBe('resumed')
+    expect(resumed.baseline).toMatchObject({
+      revision: 2,
+      activeAttempt: { attemptId, startedAfterSeq: 5, nextIndex: 1, stream: [] },
+    })
+
+    const behind = accumulator.opening({ ...cursor, nextIndex: 0 }, true)
+    expect(behind.outcome).toBe('replaced')
+    expect(behind.baseline).toMatchObject({
+      activeAttempt: { nextIndex: 1, stream: [{ type: 'text-chunks', texts: ['a'] }] },
+    })
+
+    accumulator.accept({ type: 'start', attemptId, revision: 1, turn: 2, step: 1 }, SessionSeq(9))
+    expect(accumulator.opening(cursor, true).outcome).toBe('replaced')
+    expect(accumulator.opening(
+      { attemptId, startedAfterSeq: SessionSeq(9), revision: 1, nextIndex: 0 },
+      true,
+    ).outcome).toBe('resumed')
+
+    expect(accumulator.opening(undefined, true)).toEqual({
+      baseline: accumulator.metadataSnapshot(), outcome: undefined,
+    })
+    expect(accumulator.opening(undefined, false).baseline).toBe(accumulator.snapshot())
+  })
+
+  it('replaces an attempt it no longer holds, including one that already ended', () => {
+    const accumulator = new SessionAssistantStreamAccumulator()
+    const attemptId = brandString<LlmAttemptId>('session:1')
+    accumulator.accept({ type: 'start', attemptId, revision: 1, turn: 1, step: 1 }, SessionSeq(5))
+    accumulator.accept({ type: 'chunk', attemptId, revision: 2, index: 0,
+      time: 4, chunk: { type: 'text-delta', index: 0, text: 'a' } }, SessionSeq(5))
+    const cursor = {
+      attemptId, startedAfterSeq: SessionSeq(5), revision: 2, nextIndex: 1,
+    } as const
+    expect(accumulator.opening(cursor, true).outcome).toBe('resumed')
+
+    accumulator.accept({ type: 'end', attemptId, revision: 3, index: 1,
+      outcome: { kind: 'abandoned' } }, SessionSeq(6))
+    const ended = accumulator.opening(cursor, true)
+    expect(ended.outcome).toBe('replaced')
+    expect(ended.baseline).toEqual({ revision: 3 })
+  })
+
+  it('materializes the metadata-only baseline without compacting the stream', () => {
+    const accumulator = new SessionAssistantStreamAccumulator()
+    const attemptId = brandString<LlmAttemptId>('session:1')
+    accumulator.accept({ type: 'start', attemptId, revision: 1, turn: 1, step: 1 }, SessionSeq(5))
+    for (let index = 0; index < 64; index++) {
+      accumulator.accept({
+        type: 'chunk', attemptId, revision: index + 2, index, time: index,
+        chunk: { type: 'text-delta', index: 0, text: `c${index}` },
+      }, SessionSeq(5))
+    }
+
+    const snapshot = vi.spyOn(AssistantStreamAccumulator.prototype, 'snapshot')
+    try {
+      const metadata = accumulator.metadataSnapshot()
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(metadata.activeAttempt).toMatchObject({ attemptId, nextIndex: 64, stream: [] })
+
+      const full = accumulator.snapshot()
+      expect(snapshot).toHaveBeenCalledTimes(1)
+      expect(full.activeAttempt?.stream).toHaveLength(1)
+      expect(full.activeAttempt?.stream[0]).toEqual({
+        type: 'text-chunks', time0: 0, index: 0, dt: Array.from({ length: 63 }, () => 1),
+        texts: Array.from({ length: 64 }, (_, index) => `c${index}`),
+      })
+      expect(snapshot).toHaveBeenCalledTimes(1)
+      expect(accumulator.metadataSnapshot()).toBe(metadata)
+      expect(snapshot).toHaveBeenCalledTimes(1)
+    } finally {
+      snapshot.mockRestore()
+    }
   })
 })

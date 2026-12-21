@@ -206,9 +206,14 @@
         host: !!js ctx.webStartup.host ?? '127.0.0.1'
         port: !!js ctx.webStartup.port ?? 3080
         tls: !!js ctx.webStartup.tls
-        compression: gzip
-        compressionLevel: 1
+        # Brotli/gzip response compression is on by default; set to 'none' to
+        # disable (e.g. behind a reverse proxy that compresses itself).
+        compression: !!js process.env.DSH_WEB_COMPRESSION ?? 'auto'
         compressionThresholdBytes: 1024
+        # Brotli quality 0-11 (gzip levels above 9 clamp). zlib's own brotli
+        # default is 11, a file-compression setting; 5 avoids that maximum
+        # CPU effort on every Web bundle request.
+        compressionQuality: !!js Number(process.env.DSH_WEB_COMPRESSION_QUALITY ?? 5)
 
     # Web glue owned by this bundle: resolves the built frontend dist (an
     # assembly fact of dsh-web-app, never user config), mounts the

@@ -2361,6 +2361,79 @@ describe('WorkspaceBrowser', () => {
     ])
   })
 
+  it('keeps a folded section folded when the workspace list settles again', () => {
+    const sessions = sessionState([summary('one', 2), summary('two', 1)])
+    const section: WorkspaceSection = {
+      id: 'pinned', order: 0, icon: 'pin', label: () => 'Pinned',
+      sessions: () => [sid('one')],
+    }
+    const b = mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two'])])),
+      useWorkspaceSections: hook<readonly WorkspaceSection[]>([section]),
+    })
+    fireEvent.click(screen.getByText('Pinned'))
+    expect(b.store.getSnapshot().groupExpansion).toEqual({ 'section:pinned': false })
+    rerender(b, { useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two'])])) })
+    expect(b.store.getSnapshot().groupExpansion).toEqual({ 'section:pinned': false })
+    expect(screen.queryByText('one')).toBeNull()
+  })
+
+  it('folds a section at its declared watermark base', () => {
+    const sessions = sessionState([
+      summary('one', 4), summary('two', 3), summary('three', 2), summary('four', 1),
+    ])
+    const section: WorkspaceSection = {
+      id: 'pinned', order: 0, icon: 'pin', label: () => 'Pinned', watermarkBase: 2,
+      sessions: () => [sid('one'), sid('two'), sid('three')],
+    }
+    mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two', 'three', 'four'])])),
+      useWorkspaceSections: hook<readonly WorkspaceSection[]>([section]),
+    })
+    expect(screen.getByText('one')).toBeTruthy()
+    expect(screen.getByText('two')).toBeTruthy()
+    expect(screen.queryByText('three')).toBeNull()
+    expect(screen.getByRole('button', { name: '展开其余 1 个会话' })).toBeTruthy()
+    fireEvent.click(screen.getByText('alpha'))
+    expect(screen.getByText('four')).toBeTruthy()
+  })
+
+  it('reopens a folded section for a search reveal and shows the target row', async () => {
+    vi.useFakeTimers()
+    try {
+      const open = vi.fn()
+      const searchSessions = vi.fn(async () => ({
+        items: [{ sessionId: sid('target'), snippet: '…the needle appears here…' }],
+        hasMore: false,
+      }))
+      const section: WorkspaceSection = {
+        id: 'pinned', order: 0, icon: 'pin', label: () => 'Pinned',
+        sessions: () => [sid('target')],
+      }
+      const b = mount({
+        useSessions: hook(sessionState([
+          summary('other', 2), summary('target', 1, { displayTitle: 'Needle' }),
+        ])),
+        useWorkspaces: hook(workspaceState([workspace('alpha', ['other', 'target'])])),
+        useWorkspaceSections: hook<readonly WorkspaceSection[]>([section]),
+        open, searchSessions,
+      })
+      act(() => { b.store.actions.setGroupExpanded('section:pinned', false) })
+      expect(screen.queryByText('Needle')).toBeNull()
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+      fireEvent.change(input, { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+      fireEvent.click(screen.getByRole('treeitem'))
+      expect(open).toHaveBeenCalledWith(sid('target'))
+      expect(b.store.getSnapshot().groupExpansion['section:pinned']).toBe(true)
+      expect(screen.getByText('Needle')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('drags pinned rows within the flat pinned block and keeps cross-block targets inert', () => {
     const sessions = sessionState([summary('one', 3), summary('two', 2), summary('three', 1)])
     const b = mount({

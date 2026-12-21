@@ -96,6 +96,9 @@ export interface TestSessionRemoteDefaults {
   readonly cwd: string
   readonly saveDefaultModelSelection?: (selection: AgentModelSelection) => void | Promise<void>
   readonly listWorkSliceMs?: number
+  /** Deployment follow-batch policy the controller hands to its continuation follow. */
+  readonly assistantStreamBatchSize?: number
+  readonly assistantStreamBatchDelayMs?: number
 }
 
 const installed = new WeakMap<Context, SessionController>()
@@ -396,6 +399,12 @@ async function installControllers(
       ctx,
       {
         ...defaults.listWorkSliceMs === undefined ? {} : { listWorkSliceMs: defaults.listWorkSliceMs },
+        ...defaults.assistantStreamBatchSize === undefined
+          ? {}
+          : { assistantStreamBatchSize: defaults.assistantStreamBatchSize },
+        ...defaults.assistantStreamBatchDelayMs === undefined
+          ? {}
+          : { assistantStreamBatchDelayMs: defaults.assistantStreamBatchDelayMs },
       },
     )
     await controller.initialize()

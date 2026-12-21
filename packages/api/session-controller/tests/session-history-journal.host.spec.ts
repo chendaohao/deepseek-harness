@@ -10,11 +10,14 @@ import SessionStore from '@deepseek-ai/dsh-session-store'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type LlmAttemptId, type ToolCallId, createMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { HistoryController } from '../src/history/controller.ts'
+import { SessionHistoryController, type SessionHistoryControllerOptions } from '../src/history/follow.ts'
 import { WebController } from '../src/web/controller.ts'
-import type { SessionFollowFrame, SessionPage, SessionWireEvent } from '@deepseek-ai/dsh-api-session-controller/types'
-import { createSessionTestRemote, installSessionReadTestServices } from './test-remote.ts'
+import type {
+  SessionAssistantCursor, SessionFollowFrame, SessionFollowRequest, SessionPage, SessionWireEvent,
+} from '@deepseek-ai/dsh-api-session-controller/types'
+import { createSessionTestController, createSessionTestRemote, installSessionReadTestServices } from './test-remote.ts'
 
 type CheckpointSource = Extract<MessageSource, { readonly kind: 'compact-checkpoint' }>
 
@@ -43,6 +46,17 @@ function appendAssistantText(session: Session, text: string, step: number, turn 
   }, { surfaceOp: 'append' })
 }
 
+function assistantTextChunk(
+  attemptId: AssistantStreamFrame['attemptId'],
+  revision: number,
+  index: number,
+): AssistantStreamFrame {
+  return {
+    type: 'chunk', attemptId, revision, index,
+    time: revision, chunk: { type: 'text-delta', index: 0, text: `chunk-${index}` },
+  }
+}
+
 /**
  * Append a plugin-owned log-only event. The host proxy is projection-only, so it
  * declares no compaction vocabulary; the cast writes the real event shape without
@@ -63,9 +77,15 @@ async function harness(): Promise<{ ctx: Context }> {
 }
 
 /** Initialize the independent snapshot owner and Web aggregation for direct journal tests. */
-async function controllers(ctx: Context): Promise<{ history: HistoryController; web: WebController }> {
+async function controllers(
+  ctx: Context,
+  followOptions?: SessionHistoryControllerOptions,
+): Promise<{ history: HistoryController; web: WebController }> {
   const history = new HistoryController(ctx)
-  return { history, web: new WebController(ctx, history, (observation) => { observation[Symbol.dispose]() }) }
+  return {
+    history,
+    web: new WebController(ctx, history, (observation) => { observation[Symbol.dispose]() }, followOptions),
+  }
 }
 
 /** Drain one Session follow until `count` event frames arrive. */
@@ -1007,5 +1027,782 @@ describe('Session history raw journal', () => {
       await iterator.next()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('sends the live attempt prefix only to an ordinary opening, not a continuation', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-live-attempt-prefix'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-continuation-metadata')
+    const abort = new AbortController()
+    const emit = (frame: AssistantStreamFrame): void => {
+      ctx.emit('agent/assistant-stream', { agent, frame })
+    }
+    emit({ type: 'start', attemptId, revision: 1, turn: 1, step: 1 })
+    emit({ type: 'chunk', attemptId, revision: 2, index: 0, time: 1, chunk: { type: 'text-delta', index: 0, text: 'a' } })
+
+    const ordinary = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      const opening = await ordinary.next()
+      expect(opening).toMatchObject({
+        done: false,
+        value: {
+          type: 'snapshot',
+          assistantStream: {
+            activeAttempt: { attemptId, nextIndex: 1, stream: [{ type: 'text-chunks', texts: ['a'] }] },
+          },
+        },
+      })
+    } finally {
+      await ordinary.return?.()
+    }
+
+    const continued = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+      afterSeq: -1,
+    }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      const opening = await continued.next()
+      expect(opening).toMatchObject({
+        done: false,
+        value: {
+          type: 'snapshot',
+          continued: true,
+          assistantStream: {
+            revision: 2,
+            activeAttempt: { attemptId, startedAfterSeq: -1, turn: 1, step: 1, nextIndex: 1, stream: [] },
+          },
+        },
+      })
+    } finally {
+      abort.abort()
+      await continued.return?.()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps the first chunk immediate and batches later chunks before the attempt end', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-first-chunk-immediate'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-attempt')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+    const emit = (frame: AssistantStreamFrame): void => {
+      ctx.emit('agent/assistant-stream', { agent, frame })
+    }
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      const start: AssistantStreamFrame = {
+        type: 'start', attemptId, revision: 1, turn: 1, step: 1,
+      }
+      emit(start)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false,
+        value: { type: 'assistant-stream', frame: { ...start, startedAfterSeq: -1 } },
+      })
+      const first = assistantTextChunk(attemptId, 2, 0)
+      emit(first)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream', frame: first },
+      })
+
+      const batched = [1, 2, 3].map(index => assistantTextChunk(attemptId, index + 2, index))
+      for (const frame of batched) emit(frame)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: batched },
+      })
+
+      const pending = assistantTextChunk(attemptId, 6, 4)
+      const end: AssistantStreamFrame = {
+        type: 'end', attemptId, revision: 7, index: 5, outcome: { kind: 'abandoned' },
+      }
+      emit(pending)
+      emit(end)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: [pending] },
+      })
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream', frame: end },
+      })
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('reduces a 1,000-chunk burst to 19 ordered follow frames', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-thousand-chunk-burst'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-thousand')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+    const frames: SessionFollowFrame[] = []
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      for (let index = 0; index < 1_000; index++) {
+        ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, index + 2, index) })
+      }
+      const end: AssistantStreamFrame = {
+        type: 'end', attemptId, revision: 1_002, index: 1_000, outcome: { kind: 'abandoned' },
+      }
+      ctx.emit('agent/assistant-stream', { agent, frame: end })
+      for (let index = 0; index < 19; index++) {
+        const next = await iterator.next()
+        if (next.done !== false || next.value === undefined) throw new Error('follow ended before all frames arrived')
+        frames.push(next.value)
+      }
+      expect(frames).toHaveLength(19)
+      expect(frames.filter(frame => frame.type === 'assistant-stream-batch')).toHaveLength(16)
+      expect(frames[0]).toMatchObject({ type: 'assistant-stream', frame: { type: 'start' } })
+      expect(frames[1]).toMatchObject({ type: 'assistant-stream', frame: { type: 'chunk', index: 0 } })
+      expect(frames.at(-1)).toEqual({ type: 'assistant-stream', frame: end })
+      const chunks = frames.flatMap((frame) => {
+        if (frame.type === 'assistant-stream') return [frame.frame]
+        if (frame.type === 'assistant-stream-batch') return [...frame.frames]
+        return []
+      })
+      expect(chunks.filter(frame => frame.type === 'chunk')).toHaveLength(1_000)
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('routes a continuation through Web aggregation with the batch policy it was given', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-continuation-aggregation'), meta: { cwd: '/workspace' } })
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'prompt')
+    const held = appendAssistantText(session, 'reply', 1).seq
+    const controller = await createSessionTestController(ctx, {
+      defaultModelSelection: () => ({ provider: 'fixture', model: 'fixture-model' }),
+      cwd: '/tmp',
+      assistantStreamBatchSize: 1,
+    })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const attemptId = brandString<LlmAttemptId>('web-continuation-batch-one')
+    const abort = new AbortController()
+    const iterator = controller.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+      afterSeq: held,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({
+        done: false,
+        value: { type: 'snapshot', continued: true },
+      })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      await iterator.next()
+      for (const frame of [0, 1, 2].map(index => assistantTextChunk(attemptId, index + 2, index))) {
+        ctx.emit('agent/assistant-stream', { agent, frame })
+        await expect(iterator.next()).resolves.toEqual({
+          done: false,
+          value: { type: 'assistant-stream', frame },
+        })
+      }
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('keeps every chunk single when assistantStreamBatchSize is one', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-batch-size-one'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 1,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-single-frame-attempt')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      await iterator.next()
+      for (const frame of [0, 1, 2].map(index => assistantTextChunk(attemptId, index + 2, index))) {
+        ctx.emit('agent/assistant-stream', { agent, frame })
+        await expect(iterator.next()).resolves.toEqual({
+          done: false,
+          value: { type: 'assistant-stream', frame },
+        })
+      }
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('flushes a partial batch before a new attempt start and keeps its first chunk immediate', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-flushes-a-partial-batch'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+    })
+    const firstAttempt = brandString<LlmAttemptId>('assistant-batch-first-attempt')
+    const secondAttempt = brandString<LlmAttemptId>('assistant-batch-second-attempt')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+    const emit = (frame: AssistantStreamFrame): void => {
+      ctx.emit('agent/assistant-stream', { agent, frame })
+    }
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      emit({ type: 'start', attemptId: firstAttempt, revision: 1, turn: 1, step: 1 })
+      await iterator.next()
+      emit(assistantTextChunk(firstAttempt, 2, 0))
+      await iterator.next()
+      const pending = assistantTextChunk(firstAttempt, 3, 1)
+      const secondStart: AssistantStreamFrame = {
+        type: 'start', attemptId: secondAttempt, revision: 4, turn: 2, step: 1,
+      }
+      emit(pending)
+      emit(secondStart)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: [pending] },
+      })
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream', frame: { ...secondStart, startedAfterSeq: -1 } },
+      })
+      const secondFirst = assistantTextChunk(secondAttempt, 5, 0)
+      emit(secondFirst)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream', frame: secondFirst },
+      })
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('flushes a partial batch before a durable event', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-partial-batch-durable-event'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-durable-attempt')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      await iterator.next()
+      ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 2, 0) })
+      await iterator.next()
+      const pending = assistantTextChunk(attemptId, 3, 1)
+      ctx.emit('agent/assistant-stream', { agent, frame: pending })
+      const durable = session.append('turn/start', { turn: 1 })
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: [pending] },
+      })
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'event', event: durable },
+      })
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('flushes a partial batch before a session/created notification', async () => {
+    const { ctx } = await harness()
+    const sessionId = brandString<SessionId>('assistant-batch-created')
+    const session = await createLiveSession(ctx, { id: sessionId, meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-created-attempt')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      await iterator.next()
+      ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 2, 0) })
+      await iterator.next()
+      const pending = assistantTextChunk(attemptId, 3, 1)
+      ctx.emit('agent/assistant-stream', { agent, frame: pending })
+      ctx.emit('session/created', session)
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: [pending] },
+      })
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('filters the opening ordinal cut inside a buffered batch', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-filters-the-opening-ordinal'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+    })
+    const originalObserve = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery)
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const observe = vi.spyOn(ctx.sessionQuery, 'observeSession').mockImplementation(async (...args) => {
+      entered.resolve(undefined)
+      await release.promise
+      return originalObserve(...args)
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-cut-attempt')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      const opening = iterator.next()
+      await entered.promise
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 2, 0) })
+      ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 3, 1) })
+      release.resolve(undefined)
+      await expect(opening).resolves.toMatchObject({
+        done: false,
+        value: { type: 'snapshot', assistantStream: { revision: 3 } },
+      })
+
+      const afterCut = [assistantTextChunk(attemptId, 4, 2), assistantTextChunk(attemptId, 5, 3)]
+      for (const frame of afterCut) ctx.emit('agent/assistant-stream', { agent, frame })
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: afterCut },
+      })
+    } finally {
+      release.resolve(undefined)
+      observe.mockRestore()
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('opens a continuation carrying only the events after the reported cursor', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-opens-a-continuation-carrying'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'prompt')
+    const reply = appendAssistantText(session, 'reply', 1)
+    const held = reply.seq
+    const later = session.append('turn/start', { turn: 2 })
+
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      afterSeq: held,
+    }, abort.signal)[Symbol.asyncIterator]()
+    const opening = await iterator.next()
+    const snapshot = opening.value as Extract<SessionFollowFrame, { type: 'snapshot' }>
+    try {
+      expect(snapshot.continued).toBe(true)
+      expect(snapshot.cursor).toBe(later.seq)
+      expect(snapshot.records.map(record => record.event.seq)).toEqual([later.seq])
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('answers an unusable continuation cursor with a complete window instead of failing', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-answers-an-unusable-continuation'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'prompt')
+    appendAssistantText(session, 'reply', 1)
+
+    const abort = new AbortController()
+    for (const afterSeq of [session.seq + 5, session.seq + 1000]) {
+      const iterator = history.follow({
+        address: { kind: 'session', sessionId: session.id },
+        afterSeq,
+      }, abort.signal)[Symbol.asyncIterator]()
+      const opening = await iterator.next()
+      const snapshot = opening.value as Extract<SessionFollowFrame, { type: 'snapshot' }>
+      expect(snapshot.continued).toBeUndefined()
+      expect(snapshot.records.length).toBeGreaterThan(1)
+      await iterator.return?.()
+    }
+    abort.abort()
+    await ctx.fiber.dispose()
+  })
+
+  it('continues a cursor sitting exactly at the tail with an empty gap', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-continues-a-cursor-sitting'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'prompt')
+    const tail = session.seq - 1
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      afterSeq: tail,
+    }, abort.signal)[Symbol.asyncIterator]()
+    const opening = await iterator.next()
+    const snapshot = opening.value as Extract<SessionFollowFrame, { type: 'snapshot' }>
+    try {
+      expect(snapshot.continued).toBe(true)
+      expect(snapshot.cursor).toBe(tail)
+      expect(snapshot.records).toEqual([])
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('rejects a malformed continuation cursor', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-rejects-a-malformed-continuation'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const abort = new AbortController()
+    for (const afterSeq of [-2, 1.5, Number.NaN]) {
+      const iterator = history.follow({
+        address: { kind: 'session', sessionId: session.id },
+        afterSeq,
+      }, abort.signal)[Symbol.asyncIterator]()
+      await expect(iterator.next()).rejects.toThrow('afterSeq must be an integer >= -1')
+    }
+    abort.abort()
+    await ctx.fiber.dispose()
+  })
+
+  it('rejects a malformed Assistant cursor instead of answering it as a mismatch', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-rejects-a-malformed-assistant'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const abort = new AbortController()
+    const valid: SessionAssistantCursor = {
+      attemptId: brandString<LlmAttemptId>('cursor-attempt'),
+      startedAfterSeq: SessionSeq(0),
+      revision: 1,
+      nextIndex: 0,
+    }
+    const nullCursor = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+      assistantCursor: null as never,
+    }, abort.signal)[Symbol.asyncIterator]()
+    await expect(nullCursor.next()).rejects.toThrow('assistantCursor must be an object')
+    const primitiveCursor = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+      assistantCursor: 'cursor' as never,
+    }, abort.signal)[Symbol.asyncIterator]()
+    await expect(primitiveCursor.next()).rejects.toThrow('assistantCursor must be an object')
+
+    const cases: readonly [string, (request: Record<string, unknown>) => Record<string, unknown>][] = [
+      ['assistantCursor.attemptId must be a non-empty string',
+        request => ({ ...request, attemptId: '' })],
+      ['assistantCursor.startedAfterSeq must be an integer >= -1',
+        request => ({ ...request, startedAfterSeq: -2 })],
+      ['assistantCursor.revision must be a non-negative integer',
+        request => ({ ...request, revision: -1 })],
+      ['assistantCursor.nextIndex must be a non-negative integer',
+        request => ({ ...request, nextIndex: 1.5 })],
+    ]
+    try {
+      for (const [message, mutate] of cases) {
+        const request = JSON.parse(JSON.stringify({
+          address: { kind: 'session', sessionId: session.id },
+          assistantStream: true,
+          assistantCursor: mutate({ ...valid }),
+        })) as SessionFollowRequest
+        const iterator = history.follow(request, abort.signal)[Symbol.asyncIterator]()
+        await expect(iterator.next()).rejects.toThrow(message)
+      }
+      const iterator = history.follow({
+        address: { kind: 'session', sessionId: session.id },
+        assistantCursor: valid,
+      }, abort.signal)[Symbol.asyncIterator]()
+      await expect(iterator.next()).rejects.toThrow('assistantCursor requires assistantStream')
+    } finally {
+      abort.abort()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('answers a reported Assistant position with metadata only while it still matches', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-answers-a-reported-assistant'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const attemptId = brandString<LlmAttemptId>('cursor-live-attempt')
+    const emit = (frame: AssistantStreamFrame): void => {
+      ctx.emit('agent/assistant-stream', { agent, frame })
+    }
+    emit({ type: 'start', attemptId, revision: 1, turn: 1, step: 1 })
+    emit({
+      type: 'chunk', attemptId, revision: 2, index: 0,
+      time: 1, chunk: { type: 'text-delta', index: 0, text: 'a' },
+    })
+    const first = new AbortController()
+    const cursor = await (async () => {
+      const iterator = history.follow({
+        address: { kind: 'session', sessionId: session.id },
+        assistantStream: true,
+      }, first.signal)[Symbol.asyncIterator]()
+      const opening = await iterator.next()
+      first.abort()
+      await iterator.next()
+      return (opening.value as Extract<SessionFollowFrame, { type: 'snapshot' }>).cursor
+    })()
+
+    const position: SessionAssistantCursor = {
+      attemptId, startedAfterSeq: -1, revision: 2, nextIndex: 1,
+    }
+    const abort = new AbortController()
+    const matching = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      afterSeq: cursor,
+      assistantStream: true,
+      assistantCursor: position,
+    }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      await expect(matching.next()).resolves.toMatchObject({
+        value: {
+          type: 'snapshot',
+          continued: true,
+          assistantCursorApplied: 'resumed',
+          assistantStream: { activeAttempt: { attemptId, nextIndex: 1, stream: [] } },
+        },
+      })
+    } finally {
+      abort.abort()
+      await matching.next()
+    }
+
+    const behind = new AbortController()
+    const stale = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      afterSeq: cursor,
+      assistantStream: true,
+      assistantCursor: { ...position, nextIndex: 0 },
+    }, behind.signal)[Symbol.asyncIterator]()
+    try {
+      await expect(stale.next()).resolves.toMatchObject({
+        value: {
+          type: 'snapshot',
+          continued: true,
+          assistantCursorApplied: 'replaced',
+          assistantStream: {
+            activeAttempt: {
+              attemptId, nextIndex: 1, stream: [{ type: 'text-chunks', texts: ['a'] }],
+            },
+          },
+        },
+      })
+    } finally {
+      behind.abort()
+      await stale.next()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('fails the follow stream when the live buffer overflows', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-fails-the-follow-stream'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+    }, abort.signal)[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({
+      done: false,
+      value: { type: 'snapshot' },
+    })
+    for (let index = 0; index < 10_100; index++) {
+      session.append('turn/start', { turn: index })
+    }
+    await expect(iterator.next()).rejects.toMatchObject({
+      code: 'session/stream-overflow',
+      message: 'session follow buffer exceeded',
+    })
+    await ctx.fiber.dispose()
+  })
+
+  it('counts individual, batched, and pending Assistant frames toward the live buffer overflow', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-counts-individual-batched-and'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const attemptId = brandString<LlmAttemptId>('assistant-buffer-overflow')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      for (let index = 0; index < 10_000; index++) {
+        ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, index + 2, index) })
+      }
+      await expect(iterator.next()).rejects.toMatchObject({
+        code: 'session/stream-overflow',
+        message: 'session follow buffer exceeded',
+      })
+    } finally {
+      abort.abort()
+      await iterator.return?.()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('delivers a partial batch on the deadline instead of waiting for the next chunk', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-delivers-a-partial-batch'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+      assistantStreamBatchDelayMs: 20,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-deadline')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('agent/assistant-stream', {
+        agent,
+        frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+      })
+      await iterator.next()
+      ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 2, 0) })
+      await iterator.next()
+
+      const partial = [1, 2].map(index => assistantTextChunk(attemptId, index + 2, index))
+      for (const frame of partial) ctx.emit('agent/assistant-stream', { agent, frame })
+      await expect(iterator.next()).resolves.toEqual({
+        done: false, value: { type: 'assistant-stream-batch', frames: partial },
+      })
+    } finally {
+      await disposeFollow(ctx, iterator, abort)
+    }
+  })
+
+  it('clears the partial-batch deadline when the follow is torn down', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-clears-the-partial-batch'), meta: { cwd: '/workspace' } })
+    const agent = { id: session.id, session, status: 'running', ctx } as Agent
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() }, {
+      assistantStreamBatchSize: 3,
+      assistantStreamBatchDelayMs: 20,
+    })
+    const attemptId = brandString<LlmAttemptId>('assistant-batch-deadline-dispose')
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+      assistantStream: true,
+    }, abort.signal)[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+    ctx.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'start', attemptId, revision: 1, turn: 1, step: 1 },
+    })
+    await iterator.next()
+    ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 2, 0) })
+    await iterator.next()
+    ctx.emit('agent/assistant-stream', { agent, frame: assistantTextChunk(attemptId, 3, 1) })
+    expect(vi.getTimerCount()).toBe(1)
+
+    abort.abort()
+    await iterator.return?.()
+    expect(vi.getTimerCount()).toBe(0)
+    await ctx.fiber.dispose()
+  })
+
+  it('contains a late created-suffix read rejection after the follower is torn down', async () => {
+    const { ctx } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('journal-created-suffix-rejection'), meta: { cwd: '/workspace' } })
+    const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
+    const pending = Promise.withResolvers<readonly SessionEvent[]>()
+    const read = vi.spyOn(session, 'readEvents').mockReturnValue(pending.promise)
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled)
+    })
+    const abort = new AbortController()
+    const iterator = history.follow({
+      address: { kind: 'session', sessionId: session.id },
+    }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'snapshot' } })
+      ctx.emit('session/created', session)
+      abort.abort()
+      await iterator.return?.()
+      pending.reject(new Error('created suffix read failed after teardown'))
+      await new Promise(resolve => setImmediate(resolve))
+      expect(unhandled).toEqual([])
+    } finally {
+      read.mockRestore()
+    }
+    await ctx.fiber.dispose()
   })
 })

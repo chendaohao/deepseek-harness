@@ -664,7 +664,7 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       id: 'webserver',
       config: {
         host: '127.0.0.1', port: 0, compression: 'gzip',
-        compressionLevel: 1, compressionThresholdBytes: 1024,
+        compressionQuality: 5, compressionThresholdBytes: 1024,
       },
     },
     // The bundle's web-runtime row resolves the same built dist under test

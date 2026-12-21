@@ -14,7 +14,7 @@ import {
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
 } from '../src/client/tree.ts'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
-import { sectionGroupKey, type WorkspaceSection } from '../src/client/sections.ts'
+import { sectionGroupKey, WorkspaceSectionRegistry, type WorkspaceSection } from '../src/client/sections.ts'
 
 type SearchArgs = Parameters<typeof deriveSearchResults>
 /** Sidebar search as the component runs it: build the list's index, then search it. */
@@ -576,6 +576,23 @@ describe('deriveGroups', () => {
     expect(groups[0]!.sessions.map(node => node.id)).toEqual([sid('a')])
     expect(groups[1]!.sessions.map(node => node.id)).toEqual([sid('b')])
     expect(groups[1]!.sessionCount).toBe(1)
+  })
+
+  it('carries a section watermark base and rejects a non-positive one', () => {
+    const sessions = list(summary('a', 2), summary('b', 1))
+    const section: WorkspaceSection = {
+      id: 'pinned', order: 0, icon: 'pin', label: () => 'Pinned', watermarkBase: 3,
+      sessions: () => [sid('a')],
+    }
+    const groups = deriveGroups(
+      sessions, [workspace('first', ['a', 'b'])],
+      rowState(), noAttention, view(['first', sectionGroupKey('pinned')]), [section],
+    )
+    expect(groups[0]!.watermarkBase).toBe(3)
+    expect(groups[1]!.watermarkBase).toBeUndefined()
+    const registry = new WorkspaceSectionRegistry()
+    expect(() => registry.register({ ...section, id: 'bad', watermarkBase: 0 })).toThrow('watermarkBase')
+    expect(() => registry.register({ ...section, id: 'bad', watermarkBase: 1.5 })).toThrow('watermarkBase')
   })
 
   it('hides a collapsed section and lets only the first section claim a row', () => {

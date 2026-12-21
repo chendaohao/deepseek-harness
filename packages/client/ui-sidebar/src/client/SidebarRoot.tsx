@@ -8,7 +8,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import clsx from 'clsx'
 import {
-  FishLogo, IconAppsAddOutlineRegular, IconNewChatOutlineMedium, IconNewChatOutlineRegular,
+  FishLogo, IconAppsAddOutlineRegular, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular,
+  IconNewChatOutlineMedium, IconNewChatOutlineRegular,
   IconPanelLeftOutlineRegular, IconPinFillRegular, focusWithoutRing, isBehindModal, isDarwinDesktop, Menu, ShortcutKeys, Toast,
   Tooltip, useModalLayer, writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -23,6 +24,9 @@ import css from './SidebarRoot.module.css'
 
 /** Wide-content unmount delay; matches the 150ms wide-content fade-out. */
 const COLLAPSE_SETTLE_MS = 150
+
+/** DOM id of the launcher rows, so the group caption can name what it toggles. */
+const PANEL_ROWS_ID = 'dsh-sidebar-panel-rows'
 
 /** Format complete-build metadata for the local brand badge. */
 function localBuildVersion(): string | undefined {
@@ -102,6 +106,33 @@ type PanelMoreMenuProps =
   & Pick<InjectFace<SidebarRootInjected>, 'trackEntryClick'>
   & { readonly label: string }
 
+type PanelGroupLabelProps = Pick<InjectFace<SidebarRootInjected>, 'usePanelsExpanded' | 'setPanelsExpanded'>
+  & { readonly label: string; readonly controls: string }
+
+/**
+ * The launcher group's caption: a 24px row whose whole width toggles the rows
+ * below it. The rail has no caption — its icons are the navigation itself.
+ * @param props - the caption's copy, the id of the rows it controls, and the fold Hook and action.
+ * @returns the caption row.
+ */
+function PanelGroupLabel({ label, controls, usePanelsExpanded, setPanelsExpanded }: PanelGroupLabelProps) {
+  const expanded = usePanelsExpanded(value => value)
+  return (
+    <button
+      type="button"
+      className={css.panelGroupLabel}
+      aria-expanded={expanded}
+      aria-controls={controls}
+      onClick={() => { setPanelsExpanded(!expanded) }}
+    >
+      <span className={css.panelGroupArrow} aria-hidden="true">
+        {expanded ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
+      </span>
+      <span className={css.panelTitle}>{label}</span>
+    </button>
+  )
+}
+
 /** The panel list's More launcher: a panel-row button whose menu rows come from `sidebar.panellist.actions`. */
 function PanelMoreMenu({ wide, label, entries, onOpen, onPinnedChange, trackEntryClick, renderSlot }: PanelMoreMenuProps) {
   const [open, setOpen] = useState(false)
@@ -139,9 +170,11 @@ export function SidebarRoot({
   toggleSidebar,
   selectPanel,
   setPinned,
+  setPanelsExpanded,
   trackEntryClick,
   useRemoteAccess,
   usePanels,
+  usePanelsExpanded,
   useEntryPins,
   useEntryActions,
   useShortcuts,
@@ -151,6 +184,7 @@ export function SidebarRoot({
   renderFactorySlot,
 }: SidebarRootComponentProps) {
   const panels = usePanels(snapshot => snapshot)
+  const panelsExpanded = usePanelsExpanded(expanded => expanded)
   const unpinned = useEntryPins(ids => ids)
   const activePanelId = usePanelInfo(info => info.activePanelId)
   const hasEntryActions = useEntryActions(registered => registered)
@@ -379,34 +413,45 @@ export function SidebarRoot({
         >
           {panels.length > 0 && (
             <nav className={css.panelList} aria-label={t('panels.label')}>
-              {panels.filter(({ id }) => id === FIXED_PANEL_ID || !hasEntryActions || !unpinned.includes(id)).map(({ id, label }) => (
-                <PanelRow
-                  key={id}
-                  id={id}
-                  label={label}
-                  wide={wide}
-                  unpinLabel={t('panels.unpin', { name: label })}
-                  unpinTooltip={t('panels.unpinTooltip')}
-                  canUnpin={hasEntryActions && id !== FIXED_PANEL_ID}
-                  setPinned={setPinned}
-                  usePanelInfo={usePanelInfo}
-                  selectPanel={selectPanel}
-                  trackEntryClick={trackEntryClick}
-                  renderFactorySlot={renderFactorySlot}
-                />
-              ))}
-              {hasEntryActions && (
-                <PanelMoreMenu
-                  wide={wide}
-                  label={t('panels.more')}
-                  entries={panels.filter(({ id }) => id !== FIXED_PANEL_ID)
-                    .map(({ id, label }) => ({ id, label, pinned: !unpinned.includes(id), active: id === activePanelId }))}
-                  onOpen={openPanel}
-                  onPinnedChange={setPinned}
-                  trackEntryClick={trackEntryClick}
-                  renderSlot={renderSlot}
+              {wide && (
+                <PanelGroupLabel
+                  label={t('panels.label')}
+                  controls={PANEL_ROWS_ID}
+                  usePanelsExpanded={usePanelsExpanded}
+                  setPanelsExpanded={setPanelsExpanded}
                 />
               )}
+              {/* Kept mounted while folded so the caption's aria-controls always names a real element. */}
+              <div id={PANEL_ROWS_ID} className={css.panelRows} hidden={wide && !panelsExpanded}>
+                {panels.filter(({ id }) => id === FIXED_PANEL_ID || !hasEntryActions || !unpinned.includes(id)).map(({ id, label }) => (
+                  <PanelRow
+                    key={id}
+                    id={id}
+                    label={label}
+                    wide={wide}
+                    unpinLabel={t('panels.unpin', { name: label })}
+                    unpinTooltip={t('panels.unpinTooltip')}
+                    canUnpin={hasEntryActions && id !== FIXED_PANEL_ID}
+                    setPinned={setPinned}
+                    usePanelInfo={usePanelInfo}
+                    selectPanel={selectPanel}
+                    trackEntryClick={trackEntryClick}
+                    renderFactorySlot={renderFactorySlot}
+                  />
+                ))}
+                {hasEntryActions && (
+                  <PanelMoreMenu
+                    wide={wide}
+                    label={t('panels.more')}
+                    entries={panels.filter(({ id }) => id !== FIXED_PANEL_ID)
+                      .map(({ id, label }) => ({ id, label, pinned: !unpinned.includes(id), active: id === activePanelId }))}
+                    onOpen={openPanel}
+                    onPinnedChange={setPinned}
+                    trackEntryClick={trackEntryClick}
+                    renderSlot={renderSlot}
+                  />
+                )}
+              </div>
             </nav>
           )}
           <div className={css.regionArea}>

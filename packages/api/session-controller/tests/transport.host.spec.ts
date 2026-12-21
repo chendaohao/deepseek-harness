@@ -5,7 +5,7 @@ import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } 
 import type { Session, SessionEvent, SessionHeader, SurfaceIntent } from '@deepseek-ai/dsh-session'
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import SessionStore, { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
-import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
+import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import { subagentIdentityProjectionDefinition } from '@deepseek-ai/dsh-subagent/src/projection.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -868,4 +868,93 @@ describe('Session history and Web follow', () => {
     expect(page.hasMore).toBe(false)
   })
 
+
+  it('activates a prepared continuation only when requested and disposes its leases once', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const sessionId = brandString<SessionId>('continuation-activation')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    const disposed: string[] = []
+    const promotion: SessionObservation = {
+      source: 'prepared',
+      header,
+      ...observationData(header),
+      inheritedEventCount: SessionLogOffset(0),
+      events: [],
+      cursor: -1,
+      projections: { asOfSeq: -1, values: {}, meta: {} },
+      retain: vi.fn(),
+      [Symbol.dispose]: () => { disposed.push('promotion') },
+    }
+    const source: SessionObservation = {
+      ...promotion,
+      retain: () => promotion,
+      [Symbol.dispose]: () => { disposed.push('source') },
+    }
+    ctx.provide('sessionQuery', { observeSession: () => Promise.resolve(source) } as never)
+    const promote = vi.fn((observation: SessionObservation) => { observation[Symbol.dispose]() })
+    const { web } = controllers(ctx, promote)
+    const iterator = web.follow({
+      address: { kind: 'session', sessionId },
+      afterSeq: -1,
+      activate: true,
+    }, signal())[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot', continued: true } })
+    await iterator.return?.(undefined)
+    expect(promote).toHaveBeenCalledOnce()
+    expect(disposed.filter(entry => entry === 'source')).toHaveLength(1)
+    expect(disposed.filter(entry => entry === 'promotion')).toHaveLength(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('does not activate a prepared continuation when activate is omitted', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const sessionId = brandString<SessionId>('continuation-passive')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    const disposeSource = vi.fn()
+    const source: SessionObservation = {
+      source: 'prepared',
+      header,
+      ...observationData(header),
+      inheritedEventCount: SessionLogOffset(0),
+      events: [],
+      cursor: -1,
+      projections: { asOfSeq: -1, values: {}, meta: {} },
+      retain: () => source,
+      [Symbol.dispose]: disposeSource,
+    }
+    ctx.provide('sessionQuery', { observeSession: () => Promise.resolve(source) } as never)
+    const promote = vi.fn()
+    const { web } = controllers(ctx, promote)
+    const abort = new AbortController()
+    const iterator = web.follow({ address: { kind: 'session', sessionId }, afterSeq: -1 }, abort.signal)[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot', continued: true } })
+    expect(promote).not.toHaveBeenCalled()
+    abort.abort()
+    await expect(iterator.next()).resolves.toMatchObject({ done: true })
+    expect(disposeSource).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+  })
+
+  it('maps continuation observation cancellation and absence with the controller errors', async () => {
+    const { ctx, web } = await setup()
+    const sessionId = brandString<SessionId>('continuation-errors')
+    const address = { kind: 'session', sessionId } as const
+    const aborted = new SessionQueryError('read cancelled by carrier', 'SESSION_QUERY_ABORTED')
+    const observe = vi.spyOn(ctx.sessionQuery, 'observeSession').mockRejectedValueOnce(aborted)
+    const cancelled = web.follow({ address, afterSeq: -1 }, signal())[Symbol.asyncIterator]()
+    await expect(cancelled.next()).rejects.toMatchObject({
+      code: 'gateway/cancelled', message: 'read cancelled by carrier', cause: aborted,
+    })
+    observe.mockRejectedValueOnce(new SessionQueryError('missing', 'SESSION_QUERY_SESSION_NOT_FOUND'))
+    const missing = web.follow({ address, afterSeq: -1 }, signal())[Symbol.asyncIterator]()
+    await expect(missing.next()).rejects.toMatchObject({ code: 'session/not-found' })
+    observe.mockRestore()
+    await ctx.fiber.dispose()
+  })
 })

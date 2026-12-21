@@ -13,6 +13,8 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/client'
 import type {
   SessionAddress,
+  SessionAssistantCursor,
+  SessionAssistantCursorOutcome,
   SessionAssistantStreamBaseline,
   SessionAssistantStreamFrame,
   SessionControlFrame,
@@ -47,7 +49,23 @@ export type SessionRemote = ClientRemote['session']
 interface SessionJournalPage extends SessionPage {
   readonly projections?: SessionProjectionBaseline
   readonly assistantStream?: SessionAssistantStreamBaseline
+  /** The Host answered a continuation request: entries extend the held window. */
+  readonly continued?: true
+  /**
+   * What the opening's Assistant baseline carries, as the Host answered the
+   * position this client reported. Absent when the Host read no position.
+   */
+  readonly assistantCursorApplied?: SessionAssistantCursorOutcome
 }
+
+/**
+ * What one Hub message contributes to the Assistant stream: a single frame, or
+ * the run of frames a Host batch carries. A run is folded and published once by
+ * the Client instead of once per frame.
+ */
+type SessionAssistantStreamNotice =
+  | SessionAssistantStreamFrame
+  | readonly SessionAssistantStreamFrame[]
 
 /** One complete publication from the Session journal stream. */
 export type SessionJournalChange =
@@ -59,10 +77,12 @@ export type SessionJournalChange =
   }
   | { readonly type: 'append'; readonly entry: SessionLiveEventEntry }
   | { readonly type: 'assistant-stream'; readonly frame: SessionAssistantStreamFrame }
+  /** Consecutive frames carried by one Host message; folded as one window publication. */
+  | { readonly type: 'assistant-streams'; readonly frames: readonly SessionAssistantStreamFrame[] }
 
 function toSessionJournalChange(
   change: RemoteJournalChange<
-    SessionJournalPage, SessionHistoryRecord, SessionAssistantStreamFrame
+    SessionJournalPage, SessionHistoryRecord, SessionAssistantStreamNotice
   >,
 ): SessionJournalChange {
   switch (change.type) {
@@ -76,7 +96,9 @@ function toSessionJournalChange(
       }
     }
     case 'notification':
-      return { type: 'assistant-stream', frame: change.notification }
+      return Array.isArray(change.notification)
+        ? { type: 'assistant-streams', frames: change.notification }
+        : { type: 'assistant-stream', frame: change.notification as SessionAssistantStreamFrame }
   }
 }
 
@@ -103,6 +125,13 @@ export interface SessionControlStreamOptions {
 export interface SessionEventStreamOptions {
   /** Apply one complete event-window change. */
   readonly publish: (change: SessionJournalChange) => void
+  /**
+   * Read the Assistant position to report on a reconnect, or undefined when no
+   * attempt is open. A reported position lets the Host answer whether the
+   * attempt is still the one it holds; without one the Client can only trust
+   * that the opening's metadata describes the stream it is rendering.
+   */
+  readonly assistantCursor?: () => SessionAssistantCursor | undefined
   /** Observe a retryable carrier loss before reconnection. */
   readonly carrierFailed?: (error: RemoteStreamCarrierFailure) => void
   /** Publish a terminal stream, page, or protocol failure after opening. */
@@ -153,7 +182,7 @@ export class SessionEventStream extends RemoteJournalStream<
   SessionHistoryRecord,
   number,
   ClientSessionPageRequest,
-  SessionAssistantStreamFrame
+  SessionAssistantStreamNotice
 > {
   /**
    * @param remote - generated Session namespace and Gateway stream factory.
@@ -163,7 +192,7 @@ export class SessionEventStream extends RemoteJournalStream<
   constructor(
     private readonly remote: SessionRemotes,
     private readonly address: SessionAddress,
-    options: SessionEventStreamOptions,
+    private readonly sinks: SessionEventStreamOptions,
   ) {
     const buffered: BufferedRecords = { records: [], hostHasMore: false }
     super(remote, {
@@ -175,14 +204,15 @@ export class SessionEventStream extends RemoteJournalStream<
       last: historyRecordLastSeq,
       compare: (left, right) => left - right,
       follows: (left, right) => right === left + 1,
+      continues: page => page.continued === true,
       publish: (change) => {
         if (change.type === 'replace') buffered.records = []
-        options.publish(toSessionJournalChange(change))
+        sinks.publish(toSessionJournalChange(change))
       },
-      ...(options.carrierFailed === undefined
+      ...(sinks.carrierFailed === undefined
         ? {}
-        : { carrierFailed: options.carrierFailed }),
-      failed: options.failed,
+        : { carrierFailed: sinks.carrierFailed }),
+      failed: sinks.failed,
     })
     this.buffered = buffered
   }
@@ -207,14 +237,24 @@ export class SessionEventStream extends RemoteJournalStream<
     request: ClientSessionPageRequest,
     signal: AbortSignal,
   ): AsyncIterable<RemoteJournalFrame<
-    SessionHistoryRecord, number, SessionJournalPage, SessionAssistantStreamFrame
+    SessionHistoryRecord, number, SessionJournalPage, SessionAssistantStreamNotice
   >> {
     let assistantRevision: number | undefined
+    // A reconnecting generation reports the cursor this client already applied,
+    // so the Host answers with the gap instead of the whole window again. The
+    // first generation has nothing to continue from and must not claim one.
+    const afterSeq = this.appliedCursor
+    // The Assistant position rides along only with that cursor: the Host reads
+    // it as "continue this attempt", which is only meaningful for a window the
+    // caller is already holding.
+    const assistantCursor = afterSeq === undefined ? undefined : this.sinks.assistantCursor?.()
     for await (const frame of this.remote.session.follow({
       address: this.address,
       activate: true,
       assistantStream: true,
       ...this.repairRequest(request),
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+      ...(assistantCursor === undefined ? {} : { assistantCursor }),
     }, signal)) {
       if (frame.type === 'snapshot') {
         for (const record of frame.records) assertSessionWireEvent(record.event)
@@ -226,6 +266,14 @@ export class SessionEventStream extends RemoteJournalStream<
           )
         }
         assistantRevision = frame.assistantStream.revision
+        // A Host that does not read `assistantCursor` answers without the
+        // outcome. Adopting that as a resume would append dense frames to rows
+        // it never confirmed, so a reported position with no answer is read as
+        // the replacement it might be: the caller rebuilds from what was sent.
+        const applied: SessionAssistantCursorOutcome | undefined = assistantCursor !== undefined
+          && frame.assistantCursorApplied === undefined
+          ? 'replaced'
+          : frame.assistantCursorApplied
         yield {
           type: 'opened',
           cursor: frame.cursor,
@@ -234,19 +282,32 @@ export class SessionEventStream extends RemoteJournalStream<
             hasMore: frame.hasMore,
             projections: frame.projections,
             assistantStream: frame.assistantStream,
+            ...(frame.continued === true ? { continued: true as const } : {}),
+            ...(applied === undefined ? {} : { assistantCursorApplied: applied }),
           },
         }
         continue
       }
-      if (frame.type === 'assistant-stream') {
-        const expected = (assistantRevision ?? 0) + 1
-        if (frame.frame.revision !== expected) {
-          throw new RemoteStreamCarrierError(
-            `session assistant stream skipped revision ${String(expected)}`,
-          )
+      if (frame.type === 'assistant-stream' || frame.type === 'assistant-stream-batch') {
+        const assistantFrames = frame.type === 'assistant-stream' ? [frame.frame] : frame.frames
+        // Every frame is checked against its own revision even though the run
+        // is delivered once: a gap must end this generation before any frame of
+        // the run reaches a consumer.
+        for (const assistantFrame of assistantFrames) {
+          const expected = (assistantRevision ?? 0) + 1
+          if (assistantFrame.revision !== expected) {
+            throw new RemoteStreamCarrierError(
+              `session assistant stream skipped revision ${String(expected)}`,
+            )
+          }
+          assistantRevision = assistantFrame.revision
         }
-        assistantRevision = frame.frame.revision
-        yield { type: 'notification', notification: frame.frame }
+        const [only] = assistantFrames
+        if (only !== undefined) {
+          yield assistantFrames.length === 1
+            ? { type: 'notification', notification: only }
+            : { type: 'notification', notification: assistantFrames }
+        }
         continue
       }
       assertSessionWireEvent(frame.event)

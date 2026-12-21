@@ -19,6 +19,8 @@ import {
 import type { SessionRemotes } from '../src/client/sessions/remotes.ts'
 import type {
   SessionAddress,
+  SessionAssistantCursor,
+  SessionAssistantCursorOutcome,
   SessionAssistantStreamBaseline,
   SessionAssistantStreamFrame,
   SessionControlFrame,
@@ -54,6 +56,10 @@ function snapshot(
   records: readonly SessionHistoryRecord[],
   hasMore = false,
   assistantStream: SessionAssistantStreamBaseline = { revision: 0 },
+  extra: {
+    readonly continued?: true
+    readonly assistantCursorApplied?: SessionAssistantCursorOutcome
+  } = {},
 ): SessionFollowFrame {
   return {
     type: 'snapshot',
@@ -68,11 +74,16 @@ function snapshot(
     hasMore,
     projections: { asOfSeq: cursor, values: {} },
     assistantStream,
+    ...extra,
   }
 }
 
 function assistantFrame(frame: SessionAssistantStreamFrame): SessionFollowFrame {
   return { type: 'assistant-stream', frame }
+}
+
+function assistantBatch(frames: readonly SessionAssistantStreamFrame[]): SessionFollowFrame {
+  return { type: 'assistant-stream-batch', frames }
 }
 
 function sessionClient(remote: SessionTransportRemote): SessionRemotes {
@@ -335,6 +346,58 @@ describe('Session Client stream adapters', () => {
     await stream.dispose()
   })
 
+  it('publishes an Assistant batch as one run of its frames in order', async () => {
+    const attemptId = brandString<LlmAttemptId>('transport-batch-attempt')
+    const frames: SessionAssistantStreamFrame[] = [2, 3].map(revision => ({
+      type: 'chunk', attemptId, revision, index: revision - 2,
+      time: revision, chunk: { type: 'text-delta', index: 0, text: `chunk-${revision}` },
+    }))
+    const remote = new ScriptedSessionRemote(
+      [{ frames: [snapshot(0, [entry(0)], false, { revision: 1 }), assistantBatch(frames)], hold: true }],
+      [],
+    )
+    const changes: SessionJournalChange[] = []
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: (change) => { changes.push(change) },
+      failed: vi.fn(),
+    })
+
+    try {
+      await stream.open({})
+      await vi.waitFor(() => { expect(changes).toHaveLength(2) })
+      expect(changes).toMatchObject([
+        { type: 'replace' },
+        { type: 'assistant-streams', frames },
+      ])
+    } finally {
+      await stream.dispose()
+    }
+  })
+
+  it('still checks every batch frame revision before publishing the run', async () => {
+    const attemptId = brandString<LlmAttemptId>('transport-batch-gap-attempt')
+    const frames: SessionAssistantStreamFrame[] = [2, 4].map(revision => ({
+      type: 'chunk', attemptId, revision, index: revision - 2,
+      time: revision, chunk: { type: 'text-delta', index: 0, text: `chunk-${revision}` },
+    }))
+    const remote = new ScriptedSessionRemote(
+      [{ frames: [snapshot(0, [entry(0)], false, { revision: 1 }), assistantBatch(frames)] }],
+      [],
+    )
+    const changes: SessionJournalChange[] = []
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: (change) => { changes.push(change) },
+      failed: vi.fn(),
+    })
+
+    await stream.open({})
+    await vi.waitFor(() => { expect(stream.signal.aborted).toBe(true) })
+    // A run is atomic: no frame of a message whose revisions do not chain
+    // reaches a consumer, so the gap cannot apply a partial batch first.
+    expect(changes.map(change => change.type)).toEqual(['replace'])
+    await stream.dispose()
+  })
+
   it('rejects an opted-in opening that omits its Assistant baseline', async () => {
     const remote = new ScriptedSessionRemote([{
       frames: [{
@@ -429,6 +492,57 @@ describe('Session Client stream adapters', () => {
 
     expect(changes.map(change => change.type)).toEqual([
       'replace', 'assistant-stream', 'replace',
+    ])
+    expect(changes.at(-1)).toMatchObject({
+      type: 'replace', page: { assistantStream: replacement },
+    })
+    expect(remote.pageRequests).toEqual([])
+    expect(carrierFailed).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'session assistant stream skipped revision 2',
+    }))
+    await stream.dispose()
+  })
+
+  it('rebaselines after an Assistant revision gap inside a batch without advancing the durable cursor', async () => {
+    const attemptId = brandString<LlmAttemptId>('gapped-attempt')
+    const start: SessionAssistantStreamFrame = {
+      type: 'start', attemptId, revision: 1, startedAfterSeq: -1,
+      turn: 1, step: 1,
+    }
+    const gap: SessionAssistantStreamFrame = {
+      type: 'chunk', attemptId, revision: 3, index: 0,
+      time: 1, chunk: { type: 'text-delta', index: 0, text: 'lost predecessor' },
+    }
+    const replacement: SessionAssistantStreamBaseline = {
+      revision: 3,
+      activeAttempt: {
+        attemptId,
+        startedAfterSeq: -1,
+        turn: 1,
+        step: 1,
+        nextIndex: 1,
+        stream: [{ type: 'text-chunks', time0: 1, index: 0, dt: [], texts: ['lost predecessor'] }],
+      },
+    }
+    const remote = new ScriptedSessionRemote([
+      {
+        frames: [snapshot(0, [entry(0)]), assistantBatch([start, gap])],
+      },
+      { frames: [snapshot(0, [entry(0)], false, replacement)], hold: true },
+    ], [])
+    const changes: SessionJournalChange[] = []
+    const carrierFailed = vi.fn()
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: (change) => { changes.push(change) },
+      carrierFailed,
+      failed: vi.fn(),
+    })
+
+    await stream.open({})
+    await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
+
+    expect(changes.map(change => change.type)).toEqual([
+      'replace', 'replace',
     ])
     expect(changes.at(-1)).toMatchObject({
       type: 'replace', page: { assistantStream: replacement },
@@ -585,13 +699,136 @@ describe('Session Client stream adapters', () => {
     await stream.open({ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
     await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
 
+    // The replacement generation reports the cursor this client already
+    // applied (entry(2) -> seq 2) so the Host can answer with the gap; the first
+    // generation has nothing to continue from and claims no cursor.
     expect(remote.followRequests).toEqual([
       { address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
-      { address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      {
+        address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500,
+        turnWindow: { minMessages: 50, minTurns: 2 }, afterSeq: 2,
+      },
     ])
     expect(remote.pageRequests).toEqual([])
     expect(changes.map(change => change.type)).toEqual(['replace', 'append', 'replace'])
     expect(carrierFailed).toHaveBeenCalledWith(lost)
+    await stream.dispose()
+  })
+
+  it('publishes a continuation opening as a replace carrying the continued flag', async () => {
+    // The Host answers a reported cursor with only the gap. The adapter must
+    // surface that fact rather than presenting the gap as a complete window:
+    // the fold appends a continued opening instead of replacing what the user
+    // is reading.
+    const lost = new RemoteStreamCarrierError('socket recycled on foreground return')
+    const remote = new ScriptedSessionRemote(
+      [
+        { frames: [snapshot(2, [entry(0), entry(1), entry(2)])], terminal: lost },
+        { frames: [snapshot(4, [entry(3), entry(4)], false, undefined, { continued: true })], hold: true },
+      ],
+      [],
+    )
+    const changes: SessionJournalChange[] = []
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: (change) => { changes.push(change) },
+      failed: vi.fn(),
+    })
+
+    await stream.open({ maxMessages: 50 })
+    await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
+    expect(remote.followRequests[1]).toMatchObject({ afterSeq: 2 })
+    await vi.waitFor(() => {
+      expect(changes.filter(change => change.type === 'replace')).toHaveLength(2)
+    })
+    const replacements = changes.filter(change => change.type === 'replace')
+    const [replacement, continuation] = replacements
+    // Only the continuation is marked, and only it carries the gap.
+    expect(replacement?.type === 'replace' ? replacement.page.continued : 'missing').toBeUndefined()
+    expect(continuation?.type === 'replace' ? continuation.page.continued : 'missing').toBe(true)
+    expect(continuation?.type === 'replace' ? continuation.entries.map(entry => entry.event.seq) : [])
+      .toEqual([3, 4])
+    await stream.dispose()
+  })
+
+  it('reports a resumed Assistant position and the Host outcome it answered', async () => {
+    const attemptId = brandString<LlmAttemptId>('resumed-attempt')
+    const cursor: SessionAssistantCursor = {
+      attemptId, startedAfterSeq: -1, revision: 4, nextIndex: 2,
+    }
+    const baseline: SessionAssistantStreamBaseline = {
+      revision: 5,
+      activeAttempt: {
+        attemptId,
+        startedAfterSeq: -1,
+        turn: 1,
+        step: 1,
+        nextIndex: 2,
+        stream: [],
+      },
+    }
+    const lost = new RemoteStreamCarrierError('lost')
+    const remote = new ScriptedSessionRemote(
+      [
+        { frames: [snapshot(1, [entry(0), entry(1)])], terminal: lost },
+        {
+          frames: [snapshot(2, [entry(2)], false, baseline, {
+            continued: true, assistantCursorApplied: 'resumed',
+          })],
+          hold: true,
+        },
+      ],
+      [],
+    )
+    const changes: SessionJournalChange[] = []
+    const assistantCursor = vi.fn(() => cursor)
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: (change) => { changes.push(change) },
+      assistantCursor,
+      failed: vi.fn(),
+    })
+
+    await stream.open({})
+    await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
+    expect(remote.followRequests[0]).toEqual({ address: ADDRESS, activate: true, assistantStream: true })
+    expect(remote.followRequests[1]).toEqual({
+      address: ADDRESS, activate: true, assistantStream: true, afterSeq: 1, assistantCursor: cursor,
+    })
+    expect(assistantCursor).toHaveBeenCalledOnce()
+    await vi.waitFor(() => { expect(changes).toHaveLength(2) })
+    expect(changes[1]).toMatchObject({
+      type: 'replace',
+      page: { continued: true, assistantCursorApplied: 'resumed' },
+    })
+    await stream.dispose()
+  })
+
+  it('treats a reported Assistant position with no Host outcome as replaced', async () => {
+    const attemptId = brandString<LlmAttemptId>('no-outcome-attempt')
+    const cursor: SessionAssistantCursor = {
+      attemptId, startedAfterSeq: -1, revision: 2, nextIndex: 1,
+    }
+    const lost = new RemoteStreamCarrierError('lost')
+    const remote = new ScriptedSessionRemote(
+      [
+        { frames: [snapshot(1, [entry(0), entry(1)])], terminal: lost },
+        { frames: [snapshot(1, [], false, { revision: 2 }, { continued: true })], hold: true },
+      ],
+      [],
+    )
+    const changes: SessionJournalChange[] = []
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: (change) => { changes.push(change) },
+      assistantCursor: () => cursor,
+      failed: vi.fn(),
+    })
+
+    await stream.open({})
+    await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
+    await vi.waitFor(() => { expect(changes).toHaveLength(2) })
+    expect(changes[1]).toMatchObject({
+      type: 'replace',
+      page: { continued: true, assistantCursorApplied: 'replaced' },
+    })
     await stream.dispose()
   })
 
@@ -618,7 +855,7 @@ describe('Session Client stream adapters', () => {
     await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
     expect(remote.followRequests).toEqual([
       { address: ADDRESS, activate: true, assistantStream: true },
-      { address: ADDRESS, activate: true, assistantStream: true },
+      { address: ADDRESS, activate: true, assistantStream: true, afterSeq: 0 },
     ])
     expect(remote.pageRequests).toEqual([])
     await stream.dispose()

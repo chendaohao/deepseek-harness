@@ -105,6 +105,8 @@ export interface GroupNode {
   sectionId?: string
   /** Section header glyph; `folder` when absent. */
   icon?: 'pin' | 'folder'
+  /** Section row watermark base; the browser default when absent. */
+  watermarkBase?: number
 }
 
 /** One flat search row combining list metadata with an optional content match. */
@@ -502,6 +504,7 @@ export function deriveGroups(
         : [],
       sectionId: section.id,
       icon: section.icon ?? 'folder',
+      ...(section.watermarkBase === undefined ? {} : { watermarkBase: section.watermarkBase }),
     })
   }
   const currentClaimed = current !== undefined && claimed.has(current)

@@ -194,11 +194,11 @@ export class AssistantStreamAccumulator {
 
 /**
  * Expand compact records into the exact timed chunk sequence.
- * @param stream - compact records from one durable Assistant settlement.
+ * @param stream - candidate compact records from one durable Assistant settlement; every record is validated before expansion.
  * @returns detached timed chunks with every original delta boundary preserved.
  * @throws {TypeError} when a record or reconstructed timestamp is invalid.
  */
-export function expandAssistantStream(stream: readonly AssistantStreamRecord[]): readonly TimedStreamChunk[] {
+export function expandAssistantStream(stream: readonly unknown[]): readonly TimedStreamChunk[] {
   const chunks: TimedStreamChunk[] = []
   for (const candidate of stream) {
     const record = validateRecord(candidate)

@@ -7,21 +7,27 @@ import type { HistoryController } from '../history/controller.ts'
 import { addressId, rejectNotFound } from '../history.ts'
 import { EventListener, ListenerBuffer } from '../history/listener.ts'
 import { history, projections, resolveHistoryRequest, validateObservationAddress } from '../history/controller.ts'
+import { SessionHistoryController, type SessionHistoryControllerOptions } from '../history/follow.ts'
 import type { SessionFollowFrame, SessionFollowRequest } from '../types.ts'
 
 /** Combines opening data and consumes transformed listener output from one queue. */
 export class WebController {
+  private readonly continuationFollow: SessionHistoryController
 
   /**
    * @param ctx - Host context carrying Session queries and identity projections.
    * @param historyController - passive reading and listener construction.
    * @param promote - background activation requested before an opening snapshot is delivered.
+   * @param followOptions - live-follow batching the continuation controller applies.
    */
   constructor(
     private readonly ctx: Context,
     private readonly historyController: HistoryController,
     private readonly promote: (observation: SessionObservation) => void,
-  ) {}
+    followOptions: SessionHistoryControllerOptions = {},
+  ) {
+    this.continuationFollow = new SessionHistoryController(ctx, promote, followOptions)
+  }
 
   /**
    * Open a history snapshot and follow uncovered history and assistant notifications.
@@ -30,6 +36,12 @@ export class WebController {
    * @returns an opening snapshot followed by uncovered queued increments.
    */
   async *follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
+    // A continuation cursor selects continuation follow with bounded buffering,
+    // Assistant batch delivery, and assistantCursor reconciliation.
+    if (request.afterSeq !== undefined || request.assistantCursor !== undefined) {
+      yield* this.continuationFollow.follow(request, signal)
+      return
+    }
     const sessionId = addressId(request.address)
     const spec = resolveHistoryRequest(request)
     using queue = new ListenerBuffer<SessionFollowFrame>(this.ctx, signal)

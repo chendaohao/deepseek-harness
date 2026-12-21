@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.3.0-rc.4/webserver-compression-quality/guide.md
+/:
+  en: 5f30518ae9476688
+  zh: cb6f90d9241bdb20
+/web-server-compression-uses-compressionquality:
+  en: 2868949ee5cc5737
+  zh: 0af467534e42d0b7
+/web-server-compression-uses-compressionquality/change:
+  en: 9da22d0a982699f9
+  zh: d208bc05b49d580d
+/web-server-compression-uses-compressionquality/migration:
+  en: e11b282535021dc1
+  zh: d23c040eda195b7e

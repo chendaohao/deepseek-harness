@@ -419,11 +419,26 @@ function SessionTree({
       }
     }
   }, [groupExpansion, parents, revealGroup, setGroupExpanded])
-  const baselines = new Map(groups.map(group => [group.key, Math.max(SESSION_WATERMARK_BASE, requiredWatermark(
-    group.sessions,
-    current,
-    group.key === revealGroup ? revealSessionId : undefined,
-  ))]))
+  // A search reveal must land on a visible row, so it overrides a folded section.
+  const revealSectionKey = useMemo(() => {
+    if (revealSessionId === undefined || !workspaceReady) return undefined
+    const section = sections.find(candidate =>
+      candidate.sessions({ list, workspaces, rowState }).includes(revealSessionId))
+    return section === undefined ? undefined : sectionGroupKey(section.id)
+  }, [list, revealSessionId, rowState, sections, workspaceReady, workspaces])
+  useEffect(() => {
+    if (revealSectionKey !== undefined && groupExpansion[revealSectionKey] === false) {
+      setGroupExpanded(revealSectionKey, true)
+    }
+  }, [groupExpansion, revealSectionKey, setGroupExpanded])
+  const baselines = new Map(groups.map(group => [group.key, Math.max(
+    group.watermarkBase ?? SESSION_WATERMARK_BASE,
+    requiredWatermark(
+      group.sessions,
+      current,
+      group.key === revealGroup || group.sectionId !== undefined ? revealSessionId : undefined,
+    ),
+  )]))
   const foldedKeys = new Set(groups.filter(group => !group.expanded).map(group => group.key))
   const underFoldedAncestor = (key: string): boolean => {
     for (let owner = parents.get(key); owner !== undefined; owner = parents.get(owner)) {
@@ -504,8 +519,9 @@ function SessionTree({
     const workspaceId = group.workspaceId
     const children = childrenByParent.get(group.key) ?? []
     const compatibleDrag = workspaceDrag !== null && parents.get(workspaceDrag.workspaceId) === parents.get(group.key)
-    const watermark = sessionWatermarks[group.key] ?? SESSION_WATERMARK_BASE
-    const collapsed = watermarkRows(group.sessions, baselines.get(group.key) ?? SESSION_WATERMARK_BASE)
+    const watermarkBase = group.watermarkBase ?? SESSION_WATERMARK_BASE
+    const watermark = sessionWatermarks[group.key] ?? watermarkBase
+    const collapsed = watermarkRows(group.sessions, baselines.get(group.key) ?? watermarkBase)
     const visible = watermarkRows(group.sessions, watermark)
     const sessionsExpanded = visible.hiddenCount === 0
     rowKeys.push(`workspace:${group.key}`)
@@ -665,7 +681,7 @@ function SessionTree({
               }
               setStoredWatermarks(marks => ({
                 ...marks,
-                [group.key]: visible.hiddenCount <= SESSION_WATERMARK_BASE ? Infinity : watermark + SESSION_WATERMARK_BASE,
+                [group.key]: visible.hiddenCount <= watermarkBase ? Infinity : watermark + watermarkBase,
               }))
               setWatermarkMotionKey(key => key + 1)
             }}
@@ -971,6 +987,7 @@ export function WorkspaceBrowser({
   const shortcutState = useWorkspaceShortcuts(state => state)
   // Ordering remains live while the rail or search replaces the list body.
   const list = useSessions(state => state)
+  const sections = useWorkspaceSections(state => state)
   const storedWorkspaces = useWorkspaces(state => state.items)
   // The resolved name, not `t`, is the memo dependency: the bound seat keeps
   // its identity across a language switch.
@@ -1067,8 +1084,9 @@ export function WorkspaceBrowser({
       UNGROUPED_KEY,
       FLAT_SESSION_ORDER_KEY,
       ...workspaces.map(workspace => workspace.workspaceId),
+      ...sections.map(section => sectionGroupKey(section.id)),
     ])
-  }, [actions.retainAccountKeys, workspacePhase, workspaces])
+  }, [actions.retainAccountKeys, sections, workspacePhase, workspaces])
   useEffect(() => {
     if (list.phase !== 'ready' || workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
     // A first prompt can end blank pinning before the Workspace baseline arrives.

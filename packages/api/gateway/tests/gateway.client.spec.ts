@@ -3338,6 +3338,24 @@ describe('Remote stream client carrier lifecycle', () => {
     })
   })
 
+  it('fails a logical stream when its unconsumed inbox exceeds the frame bound', async () => {
+    await withFakeWebSocket('https://harness.example', async () => {
+      const client = new RemoteStreamMuxClient()
+      client.start()
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.OPEN) })
+      const opened = client.open('probe/watch', {}, new AbortController().signal)
+      const first = opened.next()
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets[0]?.sent.length).toBe(1) })
+      const opening = JSON.parse(FakeWebSocket.sockets[0]!.sent[0]!) as { streamId: string }
+      const socket = FakeWebSocket.sockets[0]!
+      for (let index = 0; index <= 10_000; index++) {
+        socket.receive({ type: 'item', streamId: opening.streamId, value: index })
+      }
+      await expect(first).rejects.toThrow('Remote stream inbox exceeded 10000 frames')
+      await client.close()
+    })
+  })
+
   it('completes a stream and drops a frame racing with cancellation', async () => {
     await withFakeWebSocket('https://harness.example', async () => {
       const client = new RemoteStreamMuxClient()

@@ -7,8 +7,8 @@
 
 import { describe, expect, onTestFinished, vi } from 'vitest'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session/types'
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
-import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import { RemoteStreamCarrierError } from '@deepseek-ai/dsh-api-gateway/client'
@@ -17,7 +17,10 @@ import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { createClientTest, type TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { Session } from '../src/client/sessions/session.ts'
 import { SessionEventStream } from '../src/client/transport.ts'
-import type { SessionFollowRequest, SessionEventsPage, SessionPageRequest } from '../src/types.ts'
+import type {
+  SessionAssistantCursor, SessionFollowRequest, SessionPageRequest,
+} from '../src/types.ts'
+import type { SessionEventsPage } from '../src/types.ts'
 import { entries, ev, historyValue, plainTurn } from './event-script.client.ts'
 import { sessionBench } from './remote/bench.client.ts'
 import {
@@ -1255,6 +1258,307 @@ describe('remaining branches', () => {
     expect(eventSeqs(session)).toEqual([])
   })
 
+  it('retains the held window when a reconnect answers the tail cursor with an empty continuation', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    mock.stream(FOLLOW, followScript(history(plainTurn(SessionSeq(10), 1, '问', '答'))))
+    await session.open()
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+
+    // Nothing was appended while the carrier was down, which is the ordinary
+    // phone-resume case: the replacement reports the tail cursor it already
+    // holds and the Host answers with a continuation carrying no records at all.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15)
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled on foreground return'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+
+    // The window the user is reading stays installed: an empty continuation adds
+    // nothing and removes nothing.
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+    // The acknowledged cursor stands, so the next appended event extends the held
+    // window instead of reading as a gap against its old tail.
+    await pushEvent(mock, ev.user(SessionSeq(16), '接着来'))
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15, 16])
+  })
+
+  it('adopts the assistant baseline a continuation opening carries', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId('s1-attempt')
+    mock.stream(FOLLOW, followScript(history(plainTurn(SessionSeq(10), 1, '问', '答'))))
+    await session.open()
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+
+    // The replacement generation answers with a continuation carrying the Host's
+    // live attempt. The client missed every chunk since the cursor, so the
+    // baseline is the only way it can accept the dense frames that follow.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 1,
+        activeAttempt: {
+          attemptId: attempt,
+          startedAfterSeq: SessionSeq(15),
+          turn: 2,
+          step: 1,
+          nextIndex: 1,
+          stream: [{ type: 'chunk', time: 20, chunk: { type: 'text-delta', index: 0, text: '流的' } }],
+        },
+      })
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    // Dense index 1 is the first frame after the adopted baseline. A client that
+    // ignored it has no attempt to match and silently drops the chunk, so the
+    // streaming text the user is watching would freeze.
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk', attemptId: attempt, revision: 2, index: 1, time: 21,
+        chunk: { type: 'text-delta', index: 0, text: '续' },
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+    expect(windowEntries(session).some(entry => entry.type === 'transient')).toBe(true)
+  })
+
+  it('accepts post-continuation frames from a metadata-only baseline', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId('s1-metadata-only')
+    mock.stream(FOLLOW, followScript(history(plainTurn(SessionSeq(10), 1, '问', '答'))))
+    await session.open()
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+
+    // A Host that sends a continuation can omit the compact prefix: the client
+    // already holds the durable events it would describe. The attempt metadata
+    // is what keeps index continuity intact.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 6,
+        activeAttempt: {
+          attemptId: attempt,
+          startedAfterSeq: SessionSeq(15),
+          turn: 2,
+          step: 1,
+          nextIndex: 5,
+          stream: [],
+        },
+      })
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk', attemptId: attempt, revision: 7, index: 5, time: 21,
+        chunk: { type: 'text-delta', index: 0, text: '续' },
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+    const transients = windowEntries(session).filter(entry => entry.type === 'transient')
+    expect(transients).toHaveLength(1)
+    expect(transients[0]).toMatchObject({
+      event: { data: { chunk: { type: 'text-delta', text: '续' }, turn: 2, step: 1 } },
+    })
+  })
+
+  it('keeps new chunks ordered and unclobbered when a continuation arrives after live chunks', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId('s1-continued-after-live')
+    mock.stream(FOLLOW, followScript(
+      history(plainTurn(SessionSeq(10), 1, '问', '答')),
+      { assistantStream: { revision: 1 } },
+    ))
+    await session.open()
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+
+    // Two chunks already reached the window before the carrier dropped, so the
+    // held window carries two transient rows after the durable tail.
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'start', attemptId: attempt, revision: 2, startedAfterSeq: SessionSeq(15), turn: 2, step: 1,
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream-batch',
+      frames: [0, 1].map(index => ({
+        type: 'chunk' as const,
+        attemptId: attempt,
+        revision: 3 + index,
+        index,
+        time: 20 + index,
+        chunk: { type: 'text-delta' as const, index: 0, text: `前${index}` },
+      })),
+    })
+    await mock.streams.drained(FOLLOW)
+    const before = windowEntries(session).filter(entry => entry.type === 'transient')
+    expect(before).toHaveLength(2)
+
+    // The Host answers the reconnect with attempt metadata only, exactly as a
+    // continuation past the live attempt's prefix does, and confirms it is
+    // still the attempt the client is rendering.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 5,
+        activeAttempt: {
+          attemptId: attempt,
+          startedAfterSeq: SessionSeq(15),
+          turn: 2,
+          step: 1,
+          nextIndex: 2,
+          stream: [],
+        },
+      }, 'resumed')
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk', attemptId: attempt, revision: 6, index: 2, time: 22,
+        chunk: { type: 'text-delta', index: 0, text: '续' },
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+
+    const transients = windowEntries(session).filter(entry => entry.type === 'transient')
+    // Every captured chunk keeps its own identity: a row that reuses the seq of
+    // one already in the window is dropped by the assembler as a repeat, so the
+    // user's streaming text freezes at the first chunk after the reconnect.
+    expect(new Set(transients.map(entry => entry.event.seq)).size).toBe(transients.length)
+    const seqs = transients.map(entry => entry.event.seq)
+    expect([...seqs].sort((left, right) => left - right)).toEqual(seqs)
+    expect(transients.map(entry => entry.event.data.chunk)).toEqual([
+      { type: 'text-delta', index: 0, text: '前0' },
+      { type: 'text-delta', index: 0, text: '前1' },
+      { type: 'text-delta', index: 0, text: '续' },
+    ])
+  })
+
+  it('still expands a prefix from a Host that sends one on a continuation', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId('s1-old-host')
+    mock.stream(FOLLOW, followScript(history(plainTurn(SessionSeq(10), 1, '问', '答'))))
+    await session.open()
+
+    // Compatibility with a Host that predates metadata-only continuations: the
+    // prefix arrives anyway, and the client's held window must not absorb it.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 2,
+        activeAttempt: {
+          attemptId: attempt,
+          startedAfterSeq: SessionSeq(15),
+          turn: 2,
+          step: 1,
+          nextIndex: 1,
+          stream: [{ type: 'chunk', time: 20, chunk: { type: 'text-delta', index: 0, text: '流的' } }],
+        },
+      })
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    // The continuation reseed must not install the reconstructed prefix into a
+    // window the user is reading, and it must not consume dense indices either.
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+    expect(windowEntries(session).filter(entry => entry.type === 'transient')).toHaveLength(0)
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk', attemptId: attempt, revision: 3, index: 1, time: 21,
+        chunk: { type: 'text-delta', index: 0, text: '续' },
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+    expect(windowEntries(session).filter(entry => entry.type === 'transient')).toHaveLength(1)
+  })
+
+  it('publishes one Host batch as one event-window revision', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId('s1-batch')
+    mock.stream(FOLLOW, followScript(history([]), { assistantStream: { revision: 1 } }))
+    await session.open()
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: attempt, revision: 2, startedAfterSeq: 0, turn: 1, step: 1 },
+    })
+    await mock.streams.drained(FOLLOW)
+    const before = session.eventSource.getSnapshot().revision
+
+    // One carrier message, three chunks: the row count is what the user sees,
+    // and the revision count is what every folder subscriber re-folds for.
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream-batch',
+      frames: [0, 1, 2].map(index => ({
+        type: 'chunk' as const,
+        attemptId: attempt,
+        revision: 3 + index,
+        index,
+        time: 10 + index,
+        chunk: { type: 'text-delta' as const, index: 0, text: `块${index}` },
+      })),
+    })
+    await mock.streams.drained(FOLLOW)
+
+    const window = session.eventSource.getSnapshot()
+    expect(window.entries.filter(entry => entry.type === 'transient')).toHaveLength(3)
+    expect(window.revision - before).toBe(1)
+    // One carrier message carries three chunks, and the window publishes them
+    // together: the row count is what the accumulator holds, the revision count
+    // is what every folder subscriber re-folds for.
+    expect(window.change.kind).toBe('append')
+    expect(window.change.kind === 'append' ? window.change.entries : []).toHaveLength(3)
+  })
+
+  it('keeps a durable settlement ordered after the batch that precedes it', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId('s1-batch-settle')
+    mock.stream(FOLLOW, followScript(history([]), { assistantStream: { revision: 1 } }))
+    await session.open()
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: attempt, revision: 2, startedAfterSeq: 0, turn: 1, step: 1 },
+    })
+    await mock.streams.drained(FOLLOW)
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream-batch',
+      frames: [0, 1].map(index => ({
+        type: 'chunk' as const,
+        attemptId: attempt,
+        revision: 3 + index,
+        index,
+        time: 10 + index,
+        chunk: { type: 'text-delta' as const, index: 0, text: `块${index}` },
+      })),
+    })
+    await mock.streams.drained(FOLLOW)
+    expect(windowEntries(session).filter(entry => entry.type === 'transient')).toHaveLength(2)
+
+    // The attempt's terminal marker ends the run. A batch that folded past it
+    // would leave the settlement applied against rows the fold no longer holds.
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: { type: 'end', attemptId: attempt, revision: 5, index: 2, outcome: { kind: 'abandoned' } },
+    })
+    await mock.streams.drained(FOLLOW)
+    expect(windowEntries(session).filter(entry => entry.type === 'transient')).toHaveLength(0)
+  })
+
   it('deduplicates repeated running and removal flips', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID)
     const before = session.getSnapshot()
@@ -1461,5 +1765,179 @@ describe('snapshot ownership', () => {
     expect(windowAfter).not.toBe(windowBefore)
     expect(windowAfter.entries[0]).toBe(firstEntry)
     expect(windowAfter.change).toMatchObject({ kind: 'append' })
+  })
+})
+
+/** The Assistant position a Session reported on its most recent follow opening. */
+function reportedCursor(mock: RemoteMock): SessionAssistantCursor | undefined {
+  return (mock.log.requests(FOLLOW).at(-1) as SessionFollowRequest | undefined)?.assistantCursor
+}
+
+describe('Assistant continuation cursor', () => {
+  /** Open a Session on a closed turn and start one live attempt with `chunks` applied. */
+  async function opened(
+    mock: RemoteMock,
+    start: () => Promise<TestClient>,
+    attemptId: string,
+    chunks: readonly string[],
+  ): Promise<{ session: Session; attempt: LlmAttemptId }> {
+    const session = await sessionBench(mock, start, SID)
+    const attempt = LlmAttemptId(attemptId)
+    mock.stream(FOLLOW, followScript(
+      history(plainTurn(SessionSeq(10), 1, '问', '答')),
+      { assistantStream: { revision: 1 } },
+    ))
+    await session.open()
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'start', attemptId: attempt, revision: 2, startedAfterSeq: SessionSeq(15), turn: 2, step: 1,
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+    if (chunks.length > 0) {
+      mock.streams.push(FOLLOW, {
+        type: 'assistant-stream-batch',
+        frames: chunks.map((text, index) => ({
+          type: 'chunk' as const,
+          attemptId: attempt,
+          revision: 3 + index,
+          index,
+          time: 20 + index,
+          chunk: { type: 'text-delta' as const, index: 0, text },
+        })),
+      })
+      await mock.streams.drained(FOLLOW)
+    }
+    return { session, attempt }
+  }
+
+  it('reports the position it holds and resumes without rebuilding the prefix', async ({ mock, start }) => {
+    const { session, attempt } = await opened(mock, start, 's1-resume', ['前0', '前1'])
+
+    // The Host still holds this attempt at the index the client expects, so it
+    // answers with metadata alone and says so.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 4,
+        activeAttempt: {
+          attemptId: attempt, startedAfterSeq: SessionSeq(15), turn: 2, step: 1, nextIndex: 2, stream: [],
+        },
+      }, 'resumed')
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    // Two chunks at revisions 3 and 4, so the held frame revision is the second.
+    expect(reportedCursor(mock)).toEqual({
+      attemptId: attempt, startedAfterSeq: 15, revision: 4, nextIndex: 2,
+    })
+    // The rows the user was already watching stay exactly where they were.
+    expect(windowEntries(session).filter(entry => entry.type === 'transient')).toHaveLength(2)
+    expect(windowEntries(session)
+      .filter(entry => entry.type === 'event')
+      .map(entry => entry.event.seq)).toEqual([10, 11, 12, 13, 14, 15])
+
+    mock.streams.push(FOLLOW, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk', attemptId: attempt, revision: 5, index: 2, time: 22,
+        chunk: { type: 'text-delta', index: 0, text: '续' },
+      },
+    })
+    await mock.streams.drained(FOLLOW)
+    const chunks = windowEntries(session)
+      .filter(entry => entry.type === 'transient')
+      .map(entry => entry.event.data.chunk)
+    expect(chunks).toEqual([
+      { type: 'text-delta', index: 0, text: '前0' },
+      { type: 'text-delta', index: 0, text: '前1' },
+      { type: 'text-delta', index: 0, text: '续' },
+    ])
+  })
+
+  it('installs the Host prefix when a replacement Agent restarted the stream', async ({ mock, start }) => {
+    const { session } = await opened(mock, start, 's1-restarted', ['旧0', '旧1'])
+
+    // The replacement Agent reuses the attempt id — its counter restarts with
+    // the Agent — but opens at a different durable position, so the Host says
+    // this is not the stream the client is rendering.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 2,
+        activeAttempt: {
+          attemptId: LlmAttemptId('s1-restarted'),
+          startedAfterSeq: SessionSeq(18),
+          turn: 3,
+          step: 1,
+          nextIndex: 1,
+          stream: [{ type: 'chunk', time: 30, chunk: { type: 'text-delta', index: 0, text: '新' } }],
+        },
+      }, 'replaced')
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    // The rows from the retired attempt are gone and the Host's prefix stands
+    // in their place, at positions this client never handed out.
+    const transients = windowEntries(session).filter(entry => entry.type === 'transient')
+    expect(transients).toHaveLength(1)
+    expect(transients[0]?.event.data).toMatchObject({
+      turn: 3, step: 1, chunk: { type: 'text-delta', text: '新' },
+    })
+    const seqs = windowEntries(session).map(entry => entry.event.seq)
+    expect(new Set(seqs).size).toBe(seqs.length)
+  })
+
+  it('retires the attempt when the Host holds none, leaving no running residue', async ({ mock, start }) => {
+    const { session } = await opened(mock, start, 's1-ended', ['前0'])
+
+    // The attempt ended while the carrier was down: the Host has nothing live,
+    // and the durable settlement carries the text.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 3,
+      }, 'replaced')
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    expect(windowEntries(session).filter(entry => entry.type === 'transient')).toHaveLength(0)
+    expect(eventSeqs(session)).toEqual([10, 11, 12, 13, 14, 15])
+  })
+
+  it('treats a Host that reports no outcome as having replaced the attempt', async ({ mock, start }) => {
+    const { session } = await opened(mock, start, 's1-old-host', ['前0', '前1'])
+
+    // A Host that predates the cursor reads no position, so it answers with a
+    // complete prefix and no outcome. Adopting it as resumed would append dense
+    // frames to rows nothing confirmed.
+    mock.stream(FOLLOW, ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: true }, request as SessionFollowRequest, 15, {
+        revision: 3,
+        activeAttempt: {
+          attemptId: LlmAttemptId('s1-old-host'),
+          startedAfterSeq: SessionSeq(15),
+          turn: 2,
+          step: 1,
+          nextIndex: 2,
+          stream: [{ type: 'chunk', time: 20, chunk: { type: 'text-delta', index: 0, text: '前缀' } }],
+        },
+      })
+      stream.push({ ...opening, continued: true })
+    })
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('socket recycled'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await vi.waitFor(() => { expect(session.getSnapshot().openState).toBe('open') })
+
+    const transients = windowEntries(session).filter(entry => entry.type === 'transient')
+    expect(transients).toHaveLength(1)
+    expect(transients[0]?.event.data.chunk).toEqual({ type: 'text-delta', index: 0, text: '前缀' })
   })
 })

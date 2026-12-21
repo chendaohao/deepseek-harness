@@ -74,10 +74,22 @@ export interface Config {
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /** Positive integral maximum of subsequent Assistant chunks per follow batch; 1 keeps every frame single. */
+  readonly assistantStreamBatchSize?: number
+  /**
+   * Positive integral milliseconds a partial Assistant batch may wait for the
+   * next chunk before it is delivered on its own. Bounds streaming latency when
+   * a producer is slower than batch size; the frame count per message is unaffected.
+   */
+  readonly assistantStreamBatchDelayMs?: number
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { readonly listWorkSliceMs: number }
+type ResolvedConfig = Config & {
+  readonly listWorkSliceMs: number
+  readonly assistantStreamBatchSize: number
+  readonly assistantStreamBatchDelayMs: number
+}
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -99,6 +111,8 @@ export class SessionController extends TypertRemoteService {
   static Config: z<Config, ResolvedConfig> = z.object({
     nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
     listWorkSliceMs: z.natural().min(1).default(16),
+    assistantStreamBatchSize: z.natural().min(1).default(64),
+    assistantStreamBatchDelayMs: z.natural().min(1).default(16),
   })
 
   private historyController!: HistoryController
@@ -110,15 +124,20 @@ export class SessionController extends TypertRemoteService {
   private controlState!: SessionControlController
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
+  private readonly assistantStreamBatchSize: number
+  private readonly assistantStreamBatchDelayMs: number
   private readonly promotions = new Set<Promise<void>>()
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
-   * @param config - list-scheduling deployment policy.
+   * @param config - list-scheduling and continuation-follow deployment policy.
    */
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    this.listWorkSliceMs = SessionController.Config(config).listWorkSliceMs
+    const resolved = SessionController.Config(config)
+    this.listWorkSliceMs = resolved.listWorkSliceMs
+    this.assistantStreamBatchSize = resolved.assistantStreamBatchSize
+    this.assistantStreamBatchDelayMs = resolved.assistantStreamBatchDelayMs
   }
 
   protected async [Service.init](): Promise<void> {
@@ -142,7 +161,10 @@ export class SessionController extends TypertRemoteService {
     // opening frame arriving during that await would otherwise have no listener.
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
-    this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
+    this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) }, {
+      assistantStreamBatchSize: this.assistantStreamBatchSize,
+      assistantStreamBatchDelayMs: this.assistantStreamBatchDelayMs,
+    })
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
     await this.commands.initialize()
     ctx.fiber.assertActive()

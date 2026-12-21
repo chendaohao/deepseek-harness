@@ -18,6 +18,7 @@
     "src/control.ts",
     "src/history.ts",
     "src/history/controller.ts",
+    "src/history/follow.ts",
     "src/history/listener.ts",
     "src/history/assistant-stream.ts",
     "src/state/controller.ts",
